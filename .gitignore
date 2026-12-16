@@ -1,0 +1,9 @@
+build/
+*.o
+*.a
+*.d
+*.raw.s
+*.patched.s
+__pycache__/
+*.pyc
+.DS_Store
