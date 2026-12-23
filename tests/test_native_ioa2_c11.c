@@ -10,7 +10,9 @@ int native_ioa2_c11_header_check(void) {
     if (cfg.endpoint_mask != NATIVE_IOA2_EP_ALL) return 2;
     if (cfg.enable_actuator) return 3;
     if (cfg.enable_zts_slew != 0u) return 4;
-    if (native_ioa2_volume_q15(0u) != 0u) return 5;
-    if (native_ioa2_volume_q15(100u) != 32768u) return 6;
+    if (cfg.on_endpoint_active != NULL || cfg.publish_ahs_ready) return 5;
+    if (native_ioa2_volume_q15(0u) != 0u) return 6;
+    if (native_ioa2_volume_q15(100u) != 32768u) return 7;
+    if (NATIVE_IOA2_RING_PAGE_BYTES != 16384u) return 8;
     return 0;
 }

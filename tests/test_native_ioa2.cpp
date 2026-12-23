@@ -20,6 +20,10 @@ extern "C" int native_ioa2_c11_header_check(void);
 namespace {
 
 int dummy_actuator_start(void *) { return 0; }
+void dummy_endpoint_active(void *ctx, uint32_t ep_mask, bool running) {
+    auto *last = static_cast<uint32_t *>(ctx);
+    *last = ep_mask | (running ? 0x80000000u : 0u);
+}
 
 struct MockActuator {
     int starts = 0;
@@ -256,13 +260,24 @@ void test_config_normalization() {
     assert(native_ioa2_config_normalize(&no_ops, &out));
     assert(!out.enable_actuator && out.actuator_ops == nullptr);
 
-    // enable_actuator with ops->start enabled
+    // enable_actuator with ops->start enabled + board endpoint callback & V57AP AHS ready flag
+    uint32_t ep_seen = 0u;
     NativeIOA2ActuatorOps ops = { nullptr, dummy_actuator_start, nullptr, nullptr, nullptr };
     NativeIOA2Config with_ops = {};
     with_ops.enable_actuator = true;
     with_ops.actuator_ops = &ops;
+    with_ops.on_endpoint_active = dummy_endpoint_active;
+    with_ops.on_endpoint_active_ctx = &ep_seen;
+    with_ops.publish_ahs_ready = true;
     assert(native_ioa2_config_normalize(&with_ops, &out));
     assert(out.enable_actuator && out.actuator_ops == &ops);
+    assert(out.on_endpoint_active == dummy_endpoint_active);
+    assert(out.on_endpoint_active_ctx == &ep_seen);
+    assert(out.publish_ahs_ready);
+    out.on_endpoint_active(out.on_endpoint_active_ctx, NATIVE_IOA2_EP_RECEIVER, true);
+    assert(ep_seen == (NATIVE_IOA2_EP_RECEIVER | 0x80000000u));
+    out.on_endpoint_active(out.on_endpoint_active_ctx, NATIVE_IOA2_EP_SPEAKER, false);
+    assert(ep_seen == NATIVE_IOA2_EP_SPEAKER);
 
     // Reject invalid endpoint mask bits, excessive channels, non-monotonic slew, huge noise floor
     NativeIOA2Config bad = {};

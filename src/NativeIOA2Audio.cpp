@@ -378,12 +378,32 @@ class NativeIOA2Device : public IOAudio2Device {
             setProperty(isInput ? "input streams" : "output streams", streams);
             streams->release();
         }
+        if (isActuator && gConfig.publish_ahs_ready) {
+            setProperty("AHSFirmwareReadyNotifier", kOSBooleanTrue);
+            setProperty("FirmwareReadyTimestamp", mach_absolute_time(), 64);
+        }
         if (!isActuator) {
             if (OSArray *controls = isInput ? makeMicControlsArray(selectorValue)
                                             : makeVolumeControlsArray(volumeValue)) {
                 setProperty("controls", controls);
                 controls->release();
             }
+        }
+    }
+
+    uint32_t endpointMask() const {
+        switch (kind) {
+            case EndpointKind::Speaker: return NATIVE_IOA2_EP_SPEAKER;
+            case EndpointKind::Receiver: return NATIVE_IOA2_EP_RECEIVER;
+            case EndpointKind::HPMic: return NATIVE_IOA2_EP_MIC;
+            case EndpointKind::Actuator: return NATIVE_IOA2_EP_ACTUATOR;
+        }
+        return 0u;
+    }
+
+    void notifyEndpointActive(bool active) const {
+        if (gConfig.on_endpoint_active) {
+            gConfig.on_endpoint_active(gConfig.on_endpoint_active_ctx, endpointMask(), active);
         }
     }
 
@@ -442,6 +462,7 @@ class NativeIOA2Device : public IOAudio2Device {
         }
         incServiceCounter(1u);
         armTickCall();
+        notifyEndpointActive(true);
         return kIOReturnSuccess;
     }
 
@@ -478,6 +499,7 @@ class NativeIOA2Device : public IOAudio2Device {
                        __atomic_load_n(&gState->actuator_peak, __ATOMIC_RELAXED));
             }
         }
+        notifyEndpointActive(false);
         return kIOReturnSuccess;
     }
 
@@ -767,9 +789,12 @@ NativeIOA2Device *createEndpoint(IOService *provider, EndpointKind kind,
 int16_t *allocRing(unsigned slot, uint32_t channels) {
     const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
                               static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
+    const size_t align = PAGE_SIZE > NATIVE_IOA2_RING_PAGE_BYTES
+                             ? size_t(PAGE_SIZE)
+                             : size_t(NATIVE_IOA2_RING_PAGE_BYTES);
     const size_t bytes = size_t(NATIVE_IOA2_RING_FRAMES) * channels * sizeof(int16_t);
-    const size_t alloc = bytes < PAGE_SIZE ? PAGE_SIZE : bytes;
-    gRingMems[slot] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, alloc, PAGE_SIZE);
+    const size_t alloc = (bytes + align - 1u) & ~(align - 1u);
+    gRingMems[slot] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, alloc, align);
     if (!gRingMems[slot]) return nullptr;
     auto *buf = static_cast<int16_t *>(gRingMems[slot]->getBytesNoCopy());
     if (!buf) {

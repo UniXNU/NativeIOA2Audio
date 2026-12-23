@@ -29,6 +29,11 @@ PLACEHOLDER_DISCRIMINATORS_24A446: dict[str, int] = {
 }
 
 DEFAULT_VTABLE_VA_24A446 = 0xFFFFFFF008272528
+VTABLE_VA_24A446_V57AP = 0xFFFFFE00082D4408
+ABI_VTABLE_VA: dict[str, int] = {
+    "ios27-24A446": DEFAULT_VTABLE_VA_24A446,
+    "ios27-24A446-v57ap": VTABLE_VA_24A446_V57AP,
+}
 DEFAULT_VTABLE_SLOTS = 197
 
 
@@ -184,10 +189,16 @@ def main() -> int:
         help="Optional local decompressed kernelcache for 197/197 PAC verification",
     )
     ap.add_argument(
+        "--abi",
+        choices=sorted(ABI_VTABLE_VA),
+        default="ios27-24A446",
+        help="Target kernelcache ABI profile (selects default --vtable-va)",
+    )
+    ap.add_argument(
         "--vtable-va",
         type=lambda s: int(s, 0),
-        default=DEFAULT_VTABLE_VA_24A446,
-        help="Unslid IOAudio2Device vtable VA (pointing to first slot after RTTI)",
+        default=None,
+        help="Unslid IOAudio2Device vtable VA (overrides --abi default)",
     )
     ap.add_argument(
         "--slot-count",
@@ -196,6 +207,7 @@ def main() -> int:
         help="Expected authenticated vtable slot count",
     )
     args = ap.parse_args()
+    vtable_va = args.vtable_va if args.vtable_va is not None else ABI_VTABLE_VA[args.abi]
 
     patched_text, out_lines = patch_assembly(
         args.inp.read_text(encoding="utf-8"),
@@ -208,8 +220,8 @@ def main() -> int:
             f"{args.vtable_symbol}: found {len(actual_divs)} @AUTH slots, expected {args.slot_count}"
         )
     if args.kernelcache is not None:
-        verify_against_kernelcache(actual_divs, args.kernelcache, args.vtable_va, args.slot_count)
-        print(f"patch_ioa2_asm: verified {len(actual_divs)}/{args.slot_count} PAC vtable slots exact")
+        verify_against_kernelcache(actual_divs, args.kernelcache, vtable_va, args.slot_count)
+        print(f"patch_ioa2_asm: verified {len(actual_divs)}/{args.slot_count} PAC vtable slots exact ({args.abi})")
     else:
         print(f"patch_ioa2_asm: patched 6 placeholder slots ({len(actual_divs)} @AUTH slots present)")
 

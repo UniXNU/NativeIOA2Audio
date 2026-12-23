@@ -52,6 +52,9 @@ void native_ioa2_config_init_defaults(struct NativeIOA2Config *cfg) {
         .actuator_ops = NULL,
         .manufacturer = "Apple",
         .service_counters = NULL,
+        .on_endpoint_active = NULL,
+        .on_endpoint_active_ctx = NULL,
+        .publish_ahs_ready = false,
     };
     *cfg = def;
 }
@@ -125,6 +128,9 @@ bool native_ioa2_config_normalize(const struct NativeIOA2Config *in,
         out->manufacturer = in->manufacturer;
     }
     out->service_counters = in->service_counters;
+    out->on_endpoint_active = in->on_endpoint_active;
+    out->on_endpoint_active_ctx = in->on_endpoint_active_ctx;
+    out->publish_ahs_ready = in->publish_ahs_ready;
 
     if (in->initial_route == NATIVE_IOA2_ROUTE_RECEIVER &&
         (out->endpoint_mask & NATIVE_IOA2_EP_RECEIVER) != 0u) {

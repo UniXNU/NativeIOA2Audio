@@ -70,6 +70,14 @@ def main() -> int:
         for sym, expected in PLACEHOLDERS:
             assert f"{sym}@AUTH(ia,{expected},addr)" in text, f"missing {sym}"
 
+        # V57AP ABI profile selection must succeed
+        res_v57 = subprocess.run(
+            [sys.executable, str(SCRIPT), "--abi", "ios27-24A446-v57ap", "--in", str(raw), "--out", str(out)],
+            capture_output=True,
+            text=True,
+        )
+        assert res_v57.returncode == 0, res_v57.stderr
+
         # Missing __mod_init_func must fail
         raw.write_text(make_sample_asm(include_mod_init=False), encoding="utf-8")
         res_bad = subprocess.run(

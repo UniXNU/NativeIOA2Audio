@@ -15,6 +15,7 @@ enum {
     // 4096 frames = 16 KiB for stereo int16 (power of two).
     // Absorbs 2x1024 CoreAudio write-ahead and 3-wrap ZTS slew without wrap collisions.
     NATIVE_IOA2_RING_FRAMES = 4096u,
+    NATIVE_IOA2_RING_PAGE_BYTES = 16384u,                // 16 KiB ARM64 page alignment floor
     NATIVE_IOA2_DEFAULT_OUT_LATENCY_FRAMES = 3360u,      // 1440 steady lag + 4*480 DSP flight (70.0 ms)
     NATIVE_IOA2_DEFAULT_OUT_SAFETY_FRAMES = 144u,        // 3.0 ms
     NATIVE_IOA2_DEFAULT_IN_LATENCY_FRAMES = 960u,        // 20.0 ms
@@ -31,6 +32,7 @@ enum {
     NATIVE_IOA2_EP_SPEAKER = 1u << 0,
     NATIVE_IOA2_EP_RECEIVER = 1u << 1,
     NATIVE_IOA2_EP_MIC = 1u << 2,
+    NATIVE_IOA2_EP_ACTUATOR = 1u << 3,
     NATIVE_IOA2_EP_ALL = NATIVE_IOA2_EP_SPEAKER | NATIVE_IOA2_EP_RECEIVER | NATIVE_IOA2_EP_MIC,
 };
 
@@ -84,6 +86,15 @@ struct NativeIOA2Config {
     // Optional 8-element legacy telemetry array (NULL to disable):
     // [0] published (0/1), [1] startIO count, [3] setControlValue count, [5] getIOBuffer count.
     volatile int32_t *service_counters;
+
+    // Optional board callback invoked on endpoint IO start/stop transitions.
+    // ep_mask is one of NATIVE_IOA2_EP_SPEAKER / _RECEIVER / _MIC / _ACTUATOR.
+    void (*on_endpoint_active)(void *ctx, uint32_t ep_mask, bool running);
+    void *on_endpoint_active_ctx;
+
+    // Optional V57AP property: publishes AHSFirmwareReadyNotifier on the Actuator endpoint
+    // so HapticServerManager observes firmware readiness immediately.
+    bool publish_ahs_ready;
 };
 
 // Shared lock-free state exchanged with the board/SoC PCM backend (e.g. AudioReach/GPR).
