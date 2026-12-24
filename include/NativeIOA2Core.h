@@ -62,6 +62,15 @@ bool native_ioa2_clock_on_dma(struct NativeIOA2ClockState *st,
                               uint64_t dma_frames, uint64_t now_host,
                               uint64_t *out_sample_time, uint64_t *out_host_time);
 
+// Same as native_ioa2_clock_on_dma(), clamping wrap host-time jitter to +/-0.2%
+// (+/-2000 ppm) around expected_host when tb is non-null to prevent CoreAudio
+// TimeStampOutOfLine dropouts under GLINK/scheduler latency spikes.
+bool native_ioa2_clock_on_dma_clamped(struct NativeIOA2ClockState *st,
+                                      const struct NativeIOA2Timebase *tb,
+                                      const struct NativeIOA2Slew *slew,
+                                      uint64_t dma_frames, uint64_t now_host,
+                                      uint64_t *out_sample_time, uint64_t *out_host_time);
+
 // Returns true when the fallback (non-DMA / idle DMA) timer crosses a wrap boundary.
 bool native_ioa2_clock_tick(struct NativeIOA2ClockState *st,
                             const struct NativeIOA2Timebase *tb,
