@@ -300,6 +300,37 @@ void test_config_normalization() {
     assert(!native_ioa2_config_normalize(&bad, &out));
 }
 
+void test_clock_dma_jitter_clamp() {
+    // 24 MHz timebase: 500 ticks/frame, 4096 frames = 2,048,000 ticks (+/-0.2% = +/-4096 ticks).
+    NativeIOA2Timebase tb = {};
+    assert(native_ioa2_timebase_init(NATIVE_IOA2_RATE, 125u, 3u, &tb));
+    const NativeIOA2Slew no_slew = { 0u, { 0u, 0u, 0u } };
+
+    NativeIOA2ClockState st = {};
+    const uint64_t t0 = 10000000ULL;
+    native_ioa2_clock_reset(&st, t0);
+
+    uint64_t s = 0, h = 0;
+    // Prime DMA at frame 3840 (nominal time t0 + 3840*500).
+    assert(!native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 3840u, t0 + 3840ULL * 500ULL, &s, &h));
+    // Simulate a +8 ms (+192,000 ticks) GLINK/scheduler spike on wrap 1 (frame 4320).
+    assert(native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 4320u,
+                                            t0 + 4320ULL * 500ULL + 192000ULL, &s, &h));
+    const uint64_t expected_w1 = t0 + 4096ULL * 500ULL;
+    const uint64_t max_delta = (4096ULL * 500ULL) / 500u; // 4096 ticks
+    assert(s == 4096u);
+    assert(h == expected_w1 + max_delta);
+
+    // Small +500 ppm crystal drift (+1024 ticks) passes through unclamped.
+    const uint64_t w1_host = h;
+    assert(!native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 7680u,
+                                             w1_host + (7680ULL - 4096ULL) * 500ULL + 800ULL, &s, &h));
+    assert(native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 8192u,
+                                            w1_host + 4096ULL * 500ULL + 1024ULL, &s, &h));
+    assert(s == 8192u);
+    assert(h == w1_host + 4096ULL * 500ULL + 1024ULL);
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +339,7 @@ int main() {
     test_timebase_and_muldiv();
     test_slew_math();
     test_clock_dma_and_fallback();
+    test_clock_dma_jitter_clamp();
     test_actuator_consume();
     test_config_normalization();
     std::printf("test_native_ioa2: ALL PASSED (ring=%u, rate=%u)\n",

@@ -666,7 +666,7 @@ public:
         if (__atomic_load_n(&running, __ATOMIC_ACQUIRE)) {
             uint64_t sampleTime = 0;
             uint64_t hostTime = 0;
-            if (native_ioa2_clock_on_dma(&clockState, &gSlew, dmaFrames, nowHost, &sampleTime, &hostTime)) {
+            if (native_ioa2_clock_on_dma_clamped(&clockState, &gTimebase, &gSlew, dmaFrames, nowHost, &sampleTime, &hostTime)) {
                 writeEngineStatusLocked(sampleTime, hostTime, seed, false);
             }
         }
