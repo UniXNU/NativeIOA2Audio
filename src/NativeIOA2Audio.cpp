@@ -83,24 +83,65 @@ constexpr uint32_t kSelectorSMic = fourcc('s', 'm', 'i', 'c');
 constexpr uint32_t kPropPortType = fourcc('p', 't', 'y', 'p');
 constexpr uint32_t kCustomDataRaw = fourcc('r', 'a', 'w', 'w');
 
+struct EndpointActiveSlot {
+    void (*fn)(void *ctx, uint32_t ep_mask, bool running);
+    void *ctx;
+};
+
+struct ActuatorRuntimeConfig {
+    uint32_t latency_frames;
+    uint32_t safety_frames;
+    uint32_t bucket_frames;
+    uint32_t noise_floor;
+    NativeIOA2ActuatorOps ops;
+};
+
 NativeIOA2SharedState gDefaultState = {};
 NativeIOA2SharedState *gState = &gDefaultState;
 NativeIOA2Config gConfig = {};
-NativeIOA2ActuatorOps gActuatorOps = {};
+ActuatorRuntimeConfig gActuatorCfg = {};
 NativeIOA2Timebase gTimebase = {};
-NativeIOA2Slew gSlew = {};
-bool gHasActuator = false;
+volatile uint32_t gHasActuator = 0;
+volatile int32_t *gServiceCounters = nullptr;
+EndpointActiveSlot gActiveCbSlots[2] = {};
+uint32_t gActiveCbIndex = 0;
+EndpointActiveSlot *gActiveCb = nullptr;
+
+inline NativeIOA2SharedState *currentState() {
+    return __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+}
 
 inline void incServiceCounter(unsigned idx) {
-    if (gConfig.service_counters) {
-        __atomic_add_fetch(&gConfig.service_counters[idx], 1, __ATOMIC_RELAXED);
+    volatile int32_t *counters = __atomic_load_n(&gServiceCounters, __ATOMIC_ACQUIRE);
+    if (counters) {
+        __atomic_add_fetch(&counters[idx], 1, __ATOMIC_RELAXED);
     }
 }
 
 inline void setServiceCounter(unsigned idx, int32_t value) {
-    if (gConfig.service_counters) {
-        __atomic_store_n(&gConfig.service_counters[idx], value, __ATOMIC_RELEASE);
+    volatile int32_t *counters = __atomic_load_n(&gServiceCounters, __ATOMIC_ACQUIRE);
+    if (counters) {
+        __atomic_store_n(&counters[idx], value, __ATOMIC_RELEASE);
     }
+}
+
+void installEndpointActiveCallbackLocked(void (*fn)(void *ctx, uint32_t ep_mask, bool running),
+                                         void *ctx) {
+    if (!fn) return;
+    const uint32_t next = (gActiveCbIndex + 1u) & 1u;
+    gActiveCbSlots[next].fn = fn;
+    gActiveCbSlots[next].ctx = ctx;
+    gActiveCbIndex = next;
+    __atomic_store_n(&gActiveCb, &gActiveCbSlots[next], __ATOMIC_RELEASE);
+}
+
+inline NativeIOA2Slew slewFromConfig(const NativeIOA2Config &cfg) {
+    NativeIOA2Slew s = {};
+    s.enabled = cfg.enable_zts_slew;
+    s.cum_extra[0] = cfg.zts_slew_cum_extra[0];
+    s.cum_extra[1] = cfg.zts_slew_cum_extra[1];
+    s.cum_extra[2] = cfg.zts_slew_cum_extra[2];
+    return s;
 }
 
 bool initTimebase() {
@@ -290,6 +331,7 @@ class NativeIOA2Device : public IOAudio2Device {
     volatile uint32_t running = 0;
     uint64_t seed = 0;
     NativeIOA2ClockState clockState = {};
+    NativeIOA2Slew endpointSlew = {};
     NativeIOA2ActuatorState actuatorState = {};
     volatile uint32_t actuatorBusy = 0;
     volatile uint32_t actuatorEpoch = 0;
@@ -349,8 +391,8 @@ class NativeIOA2Device : public IOAudio2Device {
             setProperty("input latency", gConfig.in_latency_frames, 32);
             setProperty("input safety offset", gConfig.in_safety_frames, 32);
         } else if (isActuator) {
-            setProperty("output latency", gConfig.actuator_latency_frames, 32);
-            setProperty("output safety offset", gConfig.actuator_safety_frames, 32);
+            setProperty("output latency", gActuatorCfg.latency_frames, 32);
+            setProperty("output safety offset", gActuatorCfg.safety_frames, 32);
         } else {
             setProperty("output latency", gConfig.out_latency_frames, 32);
             setProperty("output safety offset", gConfig.out_safety_frames, 32);
@@ -381,10 +423,6 @@ class NativeIOA2Device : public IOAudio2Device {
             setProperty(isInput ? "input streams" : "output streams", streams);
             streams->release();
         }
-        if (isActuator && gConfig.publish_ahs_ready) {
-            setProperty("AHSFirmwareReadyNotifier", kOSBooleanTrue);
-            setProperty("FirmwareReadyTimestamp", mach_absolute_time(), 64);
-        }
         if (!isActuator) {
             if (OSArray *controls = isInput ? makeMicControlsArray(selectorValue)
                                             : makeVolumeControlsArray(volumeValue)) {
@@ -405,19 +443,23 @@ class NativeIOA2Device : public IOAudio2Device {
     }
 
     void notifyEndpointActive(bool active) const {
-        if (gConfig.on_endpoint_active) {
-            gConfig.on_endpoint_active(gConfig.on_endpoint_active_ctx, endpointMask(), active);
+        const EndpointActiveSlot *slot = __atomic_load_n(&gActiveCb, __ATOMIC_ACQUIRE);
+        if (slot && slot->fn) {
+            slot->fn(slot->ctx, endpointMask(), active);
         }
     }
 
     IOReturn handleStartIO() {
         const uint64_t now = mach_absolute_time();
+        NativeIOA2SharedState *st = currentState();
         if (ringMem) {
             void *bytes = ringMem->getBytesNoCopy();
             if (bytes) memset(bytes, 0, ringMem->getLength());
         }
-        if (kind == EndpointKind::Actuator && gHasActuator && gActuatorOps.reset_cancel) {
-            gActuatorOps.reset_cancel(gActuatorOps.ctx);
+        if (kind == EndpointKind::Actuator &&
+            __atomic_load_n(&gHasActuator, __ATOMIC_ACQUIRE) != 0u &&
+            gActuatorCfg.ops.reset_cancel) {
+            gActuatorCfg.ops.reset_cancel(gActuatorCfg.ops.ctx);
         }
         if (clockLock) {
             const IOInterruptState state = IOSimpleLockLockDisableInterrupt(clockLock);
@@ -425,7 +467,7 @@ class NativeIOA2Device : public IOAudio2Device {
             ++seed;
             writeEngineStatusLocked(0, now, seed, true);
             if (kind == EndpointKind::Actuator) {
-                __atomic_store_n(&gState->actuator_anchor_host, now, __ATOMIC_RELEASE);
+                __atomic_store_n(&st->actuator_anchor_host, now, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&actuatorEpoch, 1u, __ATOMIC_ACQ_REL);
             }
             __atomic_store_n(&running, 1u, __ATOMIC_RELEASE);
@@ -435,35 +477,35 @@ class NativeIOA2Device : public IOAudio2Device {
             ++seed;
             writeEngineStatus(0, now, seed, true);
             if (kind == EndpointKind::Actuator) {
-                __atomic_store_n(&gState->actuator_anchor_host, now, __ATOMIC_RELEASE);
+                __atomic_store_n(&st->actuator_anchor_host, now, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&actuatorEpoch, 1u, __ATOMIC_ACQ_REL);
             }
             __atomic_store_n(&running, 1u, __ATOMIC_RELEASE);
         }
 
         if (kind == EndpointKind::Speaker) {
-            __atomic_store_n(&gState->speaker_anchor_host, now, __ATOMIC_RELEASE);
-            __atomic_store_n(&gState->wanted_route, NATIVE_IOA2_ROUTE_SPEAKER, __ATOMIC_RELEASE);
-            __atomic_store_n(&gState->speaker_running, 1u, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&gState->output_epoch, 1u, __ATOMIC_ACQ_REL);
-            const uint32_t starts = __atomic_add_fetch(&gState->speaker_starts, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&st->speaker_anchor_host, now, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->wanted_route, NATIVE_IOA2_ROUTE_SPEAKER, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->speaker_running, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&st->output_epoch, 1u, __ATOMIC_ACQ_REL);
+            const uint32_t starts = __atomic_add_fetch(&st->speaker_starts, 1u, __ATOMIC_RELAXED);
             printf("NativeIOA2: startIO Speaker starts=%u\n", starts);
         } else if (kind == EndpointKind::Receiver) {
-            __atomic_store_n(&gState->receiver_anchor_host, now, __ATOMIC_RELEASE);
-            __atomic_store_n(&gState->wanted_route, NATIVE_IOA2_ROUTE_RECEIVER, __ATOMIC_RELEASE);
-            __atomic_store_n(&gState->receiver_running, 1u, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&gState->output_epoch, 1u, __ATOMIC_ACQ_REL);
-            const uint32_t starts = __atomic_add_fetch(&gState->receiver_starts, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&st->receiver_anchor_host, now, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->wanted_route, NATIVE_IOA2_ROUTE_RECEIVER, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->receiver_running, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&st->output_epoch, 1u, __ATOMIC_ACQ_REL);
+            const uint32_t starts = __atomic_add_fetch(&st->receiver_starts, 1u, __ATOMIC_RELAXED);
             printf("NativeIOA2: startIO Receiver starts=%u\n", starts);
         } else if (kind == EndpointKind::HPMic) {
-            __atomic_store_n(&gState->mic_anchor_host, now, __ATOMIC_RELEASE);
-            __atomic_store_n(&gState->mic_running, 1u, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&gState->input_epoch, 1u, __ATOMIC_ACQ_REL);
-            const uint32_t starts = __atomic_add_fetch(&gState->mic_starts, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&st->mic_anchor_host, now, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->mic_running, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&st->input_epoch, 1u, __ATOMIC_ACQ_REL);
+            const uint32_t starts = __atomic_add_fetch(&st->mic_starts, 1u, __ATOMIC_RELAXED);
             printf("NativeIOA2: startIO HPMic starts=%u\n", starts);
         } else {
-            __atomic_store_n(&gState->actuator_running, 1u, __ATOMIC_RELEASE);
-            const uint32_t starts = __atomic_add_fetch(&gState->actuator_starts, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&st->actuator_running, 1u, __ATOMIC_RELEASE);
+            const uint32_t starts = __atomic_add_fetch(&st->actuator_starts, 1u, __ATOMIC_RELAXED);
             if (starts <= 5u || (starts % 20u) == 0u) {
                 printf("NativeIOA2: startIO Actuator starts=%u\n", starts);
             }
@@ -475,36 +517,38 @@ class NativeIOA2Device : public IOAudio2Device {
     }
 
     IOReturn handleStopIO() {
+        NativeIOA2SharedState *st = currentState();
         __atomic_store_n(&running, 0u, __ATOMIC_RELEASE);
         if (kind == EndpointKind::Speaker) {
-            __atomic_store_n(&gState->speaker_running, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->speaker_running, 0u, __ATOMIC_RELEASE);
             if ((gConfig.endpoint_mask & NATIVE_IOA2_EP_RECEIVER) != 0u &&
-                __atomic_load_n(&gState->receiver_running, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&gState->wanted_route, NATIVE_IOA2_ROUTE_RECEIVER, __ATOMIC_RELEASE);
-                __atomic_add_fetch(&gState->output_epoch, 1u, __ATOMIC_ACQ_REL);
+                __atomic_load_n(&st->receiver_running, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&st->wanted_route, NATIVE_IOA2_ROUTE_RECEIVER, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&st->output_epoch, 1u, __ATOMIC_ACQ_REL);
             }
             printf("NativeIOA2: stopIO Speaker\n");
         } else if (kind == EndpointKind::Receiver) {
-            __atomic_store_n(&gState->receiver_running, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->receiver_running, 0u, __ATOMIC_RELEASE);
             if ((gConfig.endpoint_mask & NATIVE_IOA2_EP_SPEAKER) != 0u &&
-                __atomic_load_n(&gState->speaker_running, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&gState->wanted_route, NATIVE_IOA2_ROUTE_SPEAKER, __ATOMIC_RELEASE);
-                __atomic_add_fetch(&gState->output_epoch, 1u, __ATOMIC_ACQ_REL);
+                __atomic_load_n(&st->speaker_running, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&st->wanted_route, NATIVE_IOA2_ROUTE_SPEAKER, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&st->output_epoch, 1u, __ATOMIC_ACQ_REL);
             }
             printf("NativeIOA2: stopIO Receiver\n");
         } else if (kind == EndpointKind::HPMic) {
-            __atomic_store_n(&gState->mic_running, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->mic_running, 0u, __ATOMIC_RELEASE);
             printf("NativeIOA2: stopIO HPMic\n");
         } else {
-            __atomic_store_n(&gState->actuator_running, 0u, __ATOMIC_RELEASE);
-            if (gHasActuator && gActuatorOps.cancel) {
-                gActuatorOps.cancel(gActuatorOps.ctx);
+            __atomic_store_n(&st->actuator_running, 0u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&gHasActuator, __ATOMIC_ACQUIRE) != 0u &&
+                gActuatorCfg.ops.cancel) {
+                gActuatorCfg.ops.cancel(gActuatorCfg.ops.ctx);
             }
-            const uint32_t starts = __atomic_load_n(&gState->actuator_starts, __ATOMIC_RELAXED);
+            const uint32_t starts = __atomic_load_n(&st->actuator_starts, __ATOMIC_RELAXED);
             if (starts <= 5u || (starts % 20u) == 0u) {
                 printf("NativeIOA2: stopIO Actuator env=%u peak=%u\n",
-                       __atomic_load_n(&gState->actuator_envelopes, __ATOMIC_RELAXED),
-                       __atomic_load_n(&gState->actuator_peak, __ATOMIC_RELAXED));
+                       __atomic_load_n(&st->actuator_envelopes, __ATOMIC_RELAXED),
+                       __atomic_load_n(&st->actuator_peak, __ATOMIC_RELAXED));
             }
         }
         notifyEndpointActive(false);
@@ -514,12 +558,14 @@ class NativeIOA2Device : public IOAudio2Device {
 public:
     const char *manufacturerOverride = nullptr;
 
-    void configureEndpoint(EndpointKind k, IOBufferMemoryDescriptor *mem, uint32_t ch, const char *mfg) {
+    void configureEndpoint(EndpointKind k, IOBufferMemoryDescriptor *mem, uint32_t ch,
+                           const char *mfg, const NativeIOA2Slew &slew) {
         kind = k;
         ringMem = mem;
         if (ringMem) ringMem->retain();
         channels = ch;
         manufacturerOverride = mfg;
+        endpointSlew = slew;
     }
 
     void free() override {
@@ -580,7 +626,8 @@ public:
     }
 
     IOReturn setControlValue(uint32_t controlID, uint32_t newValue, uint32_t *outValue) override {
-        __atomic_add_fetch(&gState->control_sets, 1u, __ATOMIC_RELAXED);
+        NativeIOA2SharedState *st = currentState();
+        __atomic_add_fetch(&st->control_sets, 1u, __ATOMIC_RELAXED);
         incServiceCounter(3u);
         if (kind == EndpointKind::Actuator) {
             return kIOReturnBadArgument;
@@ -598,9 +645,9 @@ public:
         if (controlID != kVolumeControlID) return kIOReturnBadArgument;
         volumeValue = newValue > 100u ? 100u : newValue;
         if (kind == EndpointKind::Speaker) {
-            __atomic_store_n(&gState->speaker_volume, volumeValue, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->speaker_volume, volumeValue, __ATOMIC_RELEASE);
         } else {
-            __atomic_store_n(&gState->receiver_volume, volumeValue, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->receiver_volume, volumeValue, __ATOMIC_RELEASE);
         }
         if (outValue) *outValue = volumeValue;
         if (OSArray *controls = makeVolumeControlsArray(volumeValue)) {
@@ -649,13 +696,14 @@ public:
             native_ioa2_actuator_reset(&actuatorState);
             actuatorConsumedEpoch = epoch;
         }
+        NativeIOA2SharedState *st = currentState();
         const uint64_t now = mach_absolute_time();
-        const uint64_t anchor = __atomic_load_n(&gState->actuator_anchor_host, __ATOMIC_ACQUIRE);
+        const uint64_t anchor = __atomic_load_n(&st->actuator_anchor_host, __ATOMIC_ACQUIRE);
         if (now <= anchor) return;
         const uint64_t elapsedHw = native_ioa2_ticks_to_frames(now - anchor, &gTimebase);
-        uint64_t targetPos = native_ioa2_slew_hw_to_sample_frames(elapsedHw, &gSlew);
+        uint64_t targetPos = native_ioa2_slew_hw_to_sample_frames(elapsedHw, &endpointSlew);
         const uint64_t cpos = clientOutputPos();
-        if (cpos > targetPos && (cpos - targetPos) <= gConfig.actuator_safety_frames) {
+        if (cpos > targetPos && (cpos - targetPos) <= gActuatorCfg.safety_frames) {
             targetPos = cpos;
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -664,22 +712,23 @@ public:
 
         uint8_t emit[32];
         uint32_t envelopes = 0;
-        uint32_t maxPeak = __atomic_load_n(&gState->actuator_peak, __ATOMIC_RELAXED);
+        uint32_t maxPeak = __atomic_load_n(&st->actuator_peak, __ATOMIC_RELAXED);
         const uint32_t emitCount = native_ioa2_actuator_consume(
             &actuatorState, ring, NATIVE_IOA2_RING_FRAMES, targetPos,
-            gConfig.actuator_bucket_frames, gConfig.actuator_noise_floor,
+            gActuatorCfg.bucket_frames, gActuatorCfg.noise_floor,
             emit, sizeof(emit), &envelopes, &maxPeak);
-        if (maxPeak > __atomic_load_n(&gState->actuator_peak, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&gState->actuator_peak, maxPeak, __ATOMIC_RELAXED);
+        if (maxPeak > __atomic_load_n(&st->actuator_peak, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&st->actuator_peak, maxPeak, __ATOMIC_RELAXED);
         }
         if (envelopes > 0u) {
-            __atomic_add_fetch(&gState->actuator_envelopes, envelopes, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&st->actuator_envelopes, envelopes, __ATOMIC_RELAXED);
         }
-        if (gHasActuator && gActuatorOps.enqueue_sample &&
+        if (__atomic_load_n(&gHasActuator, __ATOMIC_ACQUIRE) != 0u &&
+            gActuatorCfg.ops.enqueue_sample &&
             __atomic_load_n(&running, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&actuatorEpoch, __ATOMIC_ACQUIRE) == epoch) {
             for (uint32_t i = 0; i < emitCount; ++i) {
-                gActuatorOps.enqueue_sample(gActuatorOps.ctx, emit[i]);
+                gActuatorCfg.ops.enqueue_sample(gActuatorCfg.ops.ctx, emit[i]);
             }
         }
     }
@@ -695,7 +744,7 @@ public:
         if (__atomic_load_n(&running, __ATOMIC_ACQUIRE)) {
             uint64_t sampleTime = 0;
             uint64_t hostTime = 0;
-            if (native_ioa2_clock_on_dma_clamped(&clockState, &gTimebase, &gSlew, dmaFrames, nowHost, &sampleTime, &hostTime)) {
+            if (native_ioa2_clock_on_dma_clamped(&clockState, &gTimebase, &endpointSlew, dmaFrames, nowHost, &sampleTime, &hostTime)) {
                 writeEngineStatusLocked(sampleTime, hostTime, seed, false);
             }
         }
@@ -708,7 +757,7 @@ public:
         if (__atomic_load_n(&running, __ATOMIC_ACQUIRE)) {
             uint64_t sampleTime = 0;
             uint64_t hostTime = 0;
-            if (native_ioa2_clock_tick(&clockState, &gTimebase, &gSlew, mach_absolute_time(), &sampleTime, &hostTime)) {
+            if (native_ioa2_clock_tick(&clockState, &gTimebase, &endpointSlew, mach_absolute_time(), &sampleTime, &hostTime)) {
                 writeEngineStatusLocked(sampleTime, hostTime, seed, false);
             }
         }
@@ -716,8 +765,17 @@ public:
     }
 };
 
+// IOService subclass matched by AudioToolbox HapticServerManager::SetupFirmwareReadyObservation()
+// via IOServiceMatching("AHSFirmwareReadyNotifier") to unblock Haptic 2.0 Engine initialization.
+class AHSFirmwareReadyNotifier : public IOService {
+    OSDeclareDefaultStructors(AHSFirmwareReadyNotifier)
+};
+
 // Late MetaClass registration against stock prelinked com.apple.iokit.IOAudio2Family
 // (matches UniXNU SoftwareAES late-object pattern).
+// __GLOBAL__sub_I_NativeIOA2Audio.cpp constructs BOTH NativeIOA2Device::gMetaClass and
+// AHSFirmwareReadyNotifier::gMetaClass inside the single OSMetaClass::preModLoad/postModLoad
+// block after patch_ioa2_asm.py strips __DATA,__mod_init_func.
 extern "C" void native_ioa2_meta_init(void) __asm__("__GLOBAL__sub_I_NativeIOA2Audio.cpp");
 
 static const OSMetaClass *originalIOAudio2DeviceClass = nullptr;
@@ -731,38 +789,89 @@ NativeIOA2Device::MetaClass::MetaClass()
     : OSMetaClass("NativeIOA2Device", originalIOAudio2DeviceClass, sizeof(NativeIOA2Device)) {}
 OSDefineDefaultStructors(NativeIOA2Device, IOAudio2Device)
 
+OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService)
+static_assert(sizeof(AHSFirmwareReadyNotifier) == sizeof(IOService),
+              "AHSFirmwareReadyNotifier size mismatch");
+
 namespace {
 
+IOLock *gPublishLock = nullptr;
 bool gMetaRegistered = false;
+NativeIOA2PublishState gPublishState = {};
+volatile uint32_t gAudioPublished = 0;
+volatile uint32_t gActuatorPublished = 0;
+volatile uint32_t gWithdrawn = 0;
 NativeIOA2Device *gEndpoints[4] = {};
 IOBufferMemoryDescriptor *gRingMems[4] = {};
+AHSFirmwareReadyNotifier *gAhsNotifier = nullptr;
 thread_call_t gTickCall = nullptr;
 volatile uint32_t gTickArmed = 0;
 
+IOLock *getPublishLock() {
+    IOLock *lk = __atomic_load_n(&gPublishLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gPublishLock, &expected, fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+
+inline bool anyEndpointActive() {
+    if (__atomic_load_n(&gWithdrawn, __ATOMIC_ACQUIRE) != 0u) return false;
+    return __atomic_load_n(&gAudioPublished, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&gActuatorPublished, __ATOMIC_ACQUIRE) != 0u;
+}
+
+inline bool audioEndpointsActive() {
+    if (__atomic_load_n(&gWithdrawn, __ATOMIC_ACQUIRE) != 0u) return false;
+    return __atomic_load_n(&gAudioPublished, __ATOMIC_ACQUIRE) != 0u;
+}
+
 void ioa2TickCallback(thread_call_param_t, thread_call_param_t) {
-    if (!__atomic_load_n(&gState->published, __ATOMIC_ACQUIRE)) {
+    if (!anyEndpointActive()) {
         __atomic_store_n(&gTickArmed, 0u, __ATOMIC_RELEASE);
         return;
     }
     native_ioa2_audio_tick();
+    NativeIOA2SharedState *st = currentState();
     const bool actRunning =
-        __atomic_load_n(&gState->actuator_running, __ATOMIC_ACQUIRE) != 0;
+        __atomic_load_n(&st->actuator_running, __ATOMIC_ACQUIRE) != 0;
     const bool anyRunning =
         actRunning ||
-        __atomic_load_n(&gState->speaker_running, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gState->receiver_running, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gState->mic_running, __ATOMIC_ACQUIRE);
-    if (anyRunning && gTickCall) {
+        __atomic_load_n(&st->speaker_running, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&st->receiver_running, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&st->mic_running, __ATOMIC_ACQUIRE);
+    thread_call_t call = __atomic_load_n(&gTickCall, __ATOMIC_ACQUIRE);
+    if (anyRunning && call) {
         uint64_t next = 0;
         clock_interval_to_deadline(actRunning ? 2u : 5u, NSEC_PER_MSEC, &next);
-        thread_call_enter_delayed(gTickCall, next);
+        thread_call_enter_delayed(call, next);
     } else {
         __atomic_store_n(&gTickArmed, 0u, __ATOMIC_RELEASE);
     }
 }
 
+void ensureTickCallAllocatedLocked() {
+    if (!__atomic_load_n(&gTickCall, __ATOMIC_ACQUIRE)) {
+        thread_call_t call = thread_call_allocate(ioa2TickCallback, nullptr);
+        __atomic_store_n(&gTickCall, call, __ATOMIC_RELEASE);
+    }
+}
+
 bool registerMetaClassOnce() {
     if (gMetaRegistered) return true;
+    if (!IOService::metaClass || IOService::metaClass->getClassSize() != sizeof(IOService)) {
+        printf("NativeIOA2: IOService metaclass mismatch ptr=%p size=%u expected=%zu\n",
+               IOService::metaClass,
+               IOService::metaClass ? IOService::metaClass->getClassSize() : 0u,
+               sizeof(IOService));
+        return false;
+    }
     const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAudio2Family");
     if (loaded != kOSReturnSuccess) {
         printf("NativeIOA2: failed loading com.apple.iokit.IOAudio2Family rc=%d\n", loaded);
@@ -795,14 +904,14 @@ bool registerMetaClassOnce() {
 
 NativeIOA2Device *createEndpoint(IOService *provider, EndpointKind kind,
                                  IOBufferMemoryDescriptor *mem, uint32_t channels,
-                                 const char *manufacturer) {
+                                 const char *manufacturer, const NativeIOA2Slew &slew) {
     NativeIOA2Device *dev = OSDynamicCast(NativeIOA2Device, OSMetaClass::allocClassWithName("NativeIOA2Device"));
     if (!dev) return nullptr;
     if (!dev->init()) {
         dev->release();
         return nullptr;
     }
-    dev->configureEndpoint(kind, mem, channels, manufacturer);
+    dev->configureEndpoint(kind, mem, channels, manufacturer, slew);
     if (!dev->attach(provider)) {
         dev->release();
         return nullptr;
@@ -813,6 +922,41 @@ NativeIOA2Device *createEndpoint(IOService *provider, EndpointKind kind,
         return nullptr;
     }
     return dev;
+}
+
+AHSFirmwareReadyNotifier *createAhsFirmwareReadyNotifier(IOService *provider) {
+    AHSFirmwareReadyNotifier *svc = OSDynamicCast(
+        AHSFirmwareReadyNotifier,
+        OSMetaClass::allocClassWithName("AHSFirmwareReadyNotifier"));
+    if (!svc) return nullptr;
+    if (!svc->init()) {
+        svc->release();
+        return nullptr;
+    }
+    svc->setName("AHSFirmwareReadyNotifier");
+    svc->setProperty("FirmwareReadyTimestamp", mach_absolute_time(), 64);
+    if (!svc->attach(provider)) {
+        svc->release();
+        return nullptr;
+    }
+    if (!svc->start(provider)) {
+        svc->detach(provider);
+        svc->release();
+        return nullptr;
+    }
+    svc->registerService();
+    return svc;
+}
+
+bool publishAhsNotifierLocked(IOService *provider) {
+    if (gAhsNotifier) return true;
+    gAhsNotifier = createAhsFirmwareReadyNotifier(provider);
+    if (!gAhsNotifier) {
+        printf("NativeIOA2: AHSFirmwareReadyNotifier IOService creation failed\n");
+        return false;
+    }
+    printf("NativeIOA2: registered AHSFirmwareReadyNotifier IOService\n");
+    return true;
 }
 
 int16_t *allocRing(unsigned slot, uint32_t channels) {
@@ -834,138 +978,301 @@ int16_t *allocRing(unsigned slot, uint32_t channels) {
     return buf;
 }
 
-void cleanupPublishFailure() {
-    for (auto &ep : gEndpoints) {
+void cleanupAudioPublishFailureLocked(NativeIOA2SharedState *prevState,
+                                      bool preserveExistingActuator) {
+    for (unsigned i = 0; i < 3u; ++i) {
+        NativeIOA2Device *ep = __atomic_load_n(&gEndpoints[i], __ATOMIC_ACQUIRE);
         if (ep) {
+            __atomic_store_n(&gEndpoints[i], static_cast<NativeIOA2Device *>(nullptr), __ATOMIC_RELEASE);
             ep->terminate();
-            OSSafeReleaseNULL(ep);
+            ep->release();
         }
+        OSSafeReleaseNULL(gRingMems[i]);
     }
-    for (auto &m : gRingMems) {
-        OSSafeReleaseNULL(m);
+    NativeIOA2SharedState *st = currentState();
+    st->speaker_ring = nullptr;
+    st->receiver_ring = nullptr;
+    st->mic_ring = nullptr;
+    if (!preserveExistingActuator) {
+        st->actuator_ring = nullptr;
+        __atomic_store_n(&gState, prevState ? prevState : &gDefaultState, __ATOMIC_RELEASE);
     }
-    gState->speaker_ring = nullptr;
-    gState->receiver_ring = nullptr;
-    gState->mic_ring = nullptr;
-    gState->actuator_ring = nullptr;
-    gHasActuator = false;
-    gActuatorOps = {};
-    gState = &gDefaultState;
+}
+
+int createActuatorEndpointLocked(IOService *provider, const NativeIOA2Config &resolved,
+                                 const NativeIOA2Slew &actSlew) {
+    if (!resolved.enable_actuator || !resolved.actuator_ops || !resolved.actuator_ops->start) {
+        return EINVAL;
+    }
+    const int hapErr = resolved.actuator_ops->start(resolved.actuator_ops->ctx);
+    if (hapErr != 0) {
+        printf("NativeIOA2: actuator start hook failed err=%d\n", hapErr);
+        return hapErr < 0 ? -hapErr : hapErr;
+    }
+    int16_t *actBuf = allocRing(3, 1u);
+    if (!actBuf) {
+        printf("NativeIOA2: Actuator ring allocation failed\n");
+        return ENOMEM;
+    }
+    gActuatorCfg.latency_frames = resolved.actuator_latency_frames;
+    gActuatorCfg.safety_frames = resolved.actuator_safety_frames;
+    gActuatorCfg.bucket_frames = resolved.actuator_bucket_frames;
+    gActuatorCfg.noise_floor = resolved.actuator_noise_floor;
+    gActuatorCfg.ops = *resolved.actuator_ops;
+
+    NativeIOA2SharedState *st = currentState();
+    st->actuator_ring = actBuf;
+    __atomic_store_n(&gHasActuator, 1u, __ATOMIC_RELEASE);
+
+    NativeIOA2Device *ep = createEndpoint(provider, EndpointKind::Actuator, gRingMems[3], 1u,
+                                          resolved.manufacturer, actSlew);
+    if (!ep) {
+        __atomic_store_n(&gHasActuator, 0u, __ATOMIC_RELEASE);
+        st->actuator_ring = nullptr;
+        gActuatorCfg = {};
+        OSSafeReleaseNULL(gRingMems[3]);
+        printf("NativeIOA2: Actuator endpoint creation failed\n");
+        return EIO;
+    }
+    __atomic_store_n(&gWithdrawn, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEndpoints[3], ep, __ATOMIC_RELEASE);
+    __atomic_store_n(&gActuatorPublished, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&st->actuator_running, __ATOMIC_ACQUIRE)) {
+        armTickCall();
+    }
+    return 0;
+}
+
+int publishActuatorResolved(const NativeIOA2Config &resolved) {
+    IOLock *lk = getPublishLock();
+    if (!lk) return ENOMEM;
+    IOLockLock(lk);
+
+    NativeIOA2ActuatorPublishPlan plan = {};
+    native_ioa2_publish_plan_actuator(&gPublishState, resolved.publish_ahs_ready, &plan);
+    if (!plan.create_actuator && !plan.create_ahs_notifier) {
+        if (__atomic_load_n(&gEndpoints[3], __ATOMIC_ACQUIRE) != nullptr) {
+            __atomic_store_n(&gWithdrawn, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gActuatorPublished, 1u, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(lk);
+        return 0;
+    }
+    if (!initTimebase()) {
+        IOLockUnlock(lk);
+        return EIO;
+    }
+    if (!registerMetaClassOnce()) {
+        IOLockUnlock(lk);
+        return ENODEV;
+    }
+    IOService *provider = IOService::getPlatform();
+    if (!provider) {
+        IOLockUnlock(lk);
+        return ENODEV;
+    }
+
+    ensureTickCallAllocatedLocked();
+    if (resolved.service_counters && !__atomic_load_n(&gServiceCounters, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gServiceCounters, resolved.service_counters, __ATOMIC_RELEASE);
+    }
+    if (resolved.on_endpoint_active && !__atomic_load_n(&gActiveCb, __ATOMIC_ACQUIRE)) {
+        installEndpointActiveCallbackLocked(resolved.on_endpoint_active, resolved.on_endpoint_active_ctx);
+    }
+
+    bool actuatorCreated = false;
+    if (plan.create_actuator) {
+        const NativeIOA2Slew actSlew = slewFromConfig(resolved);
+        const int rc = createActuatorEndpointLocked(provider, resolved, actSlew);
+        if (rc != 0) {
+            IOLockUnlock(lk);
+            return rc;
+        }
+        actuatorCreated = true;
+    }
+
+    bool ahsCreated = false;
+    if (plan.create_ahs_notifier && __atomic_load_n(&gEndpoints[3], __ATOMIC_ACQUIRE) != nullptr) {
+        ahsCreated = publishAhsNotifierLocked(provider);
+    }
+
+    native_ioa2_publish_commit_actuator(&gPublishState, actuatorCreated, ahsCreated);
+    if (actuatorCreated) {
+        printf("NativeIOA2: published Actuator IOAudio2Device (ring=%u ahs_notifier=%u)\n",
+               unsigned(NATIVE_IOA2_RING_FRAMES), gAhsNotifier ? 1u : 0u);
+    }
+    IOLockUnlock(lk);
+    return 0;
 }
 
 } // namespace
 
 static void armTickCall() {
-    if (!gTickCall) return;
+    thread_call_t call = __atomic_load_n(&gTickCall, __ATOMIC_ACQUIRE);
+    if (!call) return;
+    NativeIOA2SharedState *st = currentState();
     const bool actRunning =
-        __atomic_load_n(&gState->actuator_running, __ATOMIC_ACQUIRE) != 0;
+        __atomic_load_n(&st->actuator_running, __ATOMIC_ACQUIRE) != 0;
     if (!__atomic_exchange_n(&gTickArmed, 1u, __ATOMIC_ACQ_REL) || actRunning) {
         uint64_t next = 0;
         clock_interval_to_deadline(actRunning ? 2u : 5u, NSEC_PER_MSEC, &next);
-        thread_call_enter_delayed(gTickCall, next);
+        thread_call_enter_delayed(call, next);
     }
 }
 
 extern "C" struct NativeIOA2SharedState *native_ioa2_audio_state(void) {
-    return gState;
+    return currentState();
+}
+
+extern "C" int native_ioa2_audio_publish_actuator(const struct NativeIOA2Config *cfg) {
+    NativeIOA2Config resolved = {};
+    if (!native_ioa2_actuator_config_normalize(cfg, &resolved)) {
+        return EINVAL;
+    }
+    return publishActuatorResolved(resolved);
+}
+
+extern "C" int native_ioa2_audio_publish_actuator_ops(const struct NativeIOA2ActuatorOps *ops,
+                                                      bool publish_ahs_ready,
+                                                      const char *manufacturer) {
+    NativeIOA2Config resolved = {};
+    if (!native_ioa2_actuator_config_from_ops(ops, publish_ahs_ready, manufacturer, &resolved)) {
+        return EINVAL;
+    }
+    return publishActuatorResolved(resolved);
 }
 
 extern "C" int native_ioa2_audio_publish_into(const struct NativeIOA2Config *cfg,
                                               struct NativeIOA2SharedState *external_state) {
-    if (__atomic_load_n(&gState->published, __ATOMIC_ACQUIRE)) {
-        return 0;
-    }
     NativeIOA2Config resolved = {};
     if (!native_ioa2_config_normalize(cfg, &resolved)) {
         return EINVAL;
     }
-    if (!initTimebase()) return EIO;
-    if (!registerMetaClassOnce()) return ENODEV;
 
-    IOService *provider = IOService::getPlatform();
-    if (!provider) return ENODEV;
+    IOLock *lk = getPublishLock();
+    if (!lk) return ENOMEM;
+    IOLockLock(lk);
 
-    gState = external_state ? external_state : &gDefaultState;
-    gConfig = resolved;
-    gSlew.enabled = resolved.enable_zts_slew;
-    gSlew.cum_extra[0] = resolved.zts_slew_cum_extra[0];
-    gSlew.cum_extra[1] = resolved.zts_slew_cum_extra[1];
-    gSlew.cum_extra[2] = resolved.zts_slew_cum_extra[2];
-    gHasActuator = false;
-    gActuatorOps = {};
-    if (resolved.enable_actuator && resolved.actuator_ops && resolved.actuator_ops->start) {
-        gActuatorOps = *resolved.actuator_ops;
-        gConfig.actuator_ops = &gActuatorOps;
-    } else {
-        gConfig.actuator_ops = nullptr;
+    NativeIOA2AudioPublishPlan plan = {};
+    native_ioa2_publish_plan_audio(&gPublishState, &resolved, &plan);
+    if (plan.already_published) {
+        IOLockUnlock(lk);
+        return 0;
+    }
+    if (!initTimebase()) {
+        IOLockUnlock(lk);
+        return EIO;
+    }
+    if (!registerMetaClassOnce()) {
+        IOLockUnlock(lk);
+        return ENODEV;
     }
 
-    const bool wantSpk = (resolved.endpoint_mask & NATIVE_IOA2_EP_SPEAKER) != 0u;
-    const bool wantRcv = (resolved.endpoint_mask & NATIVE_IOA2_EP_RECEIVER) != 0u;
-    const bool wantMic = (resolved.endpoint_mask & NATIVE_IOA2_EP_MIC) != 0u;
+    IOService *provider = IOService::getPlatform();
+    if (!provider) {
+        IOLockUnlock(lk);
+        return ENODEV;
+    }
+
+    NativeIOA2SharedState *prevState = currentState();
+    NativeIOA2SharedState *targetState = external_state ? external_state : &gDefaultState;
+    if (targetState != prevState) {
+        if (plan.preserve_existing_actuator) {
+            targetState->actuator_ring = prevState->actuator_ring;
+            targetState->actuator_running = __atomic_load_n(&prevState->actuator_running, __ATOMIC_ACQUIRE);
+            targetState->actuator_anchor_host = __atomic_load_n(&prevState->actuator_anchor_host, __ATOMIC_ACQUIRE);
+            targetState->actuator_starts = __atomic_load_n(&prevState->actuator_starts, __ATOMIC_RELAXED);
+            targetState->actuator_envelopes = __atomic_load_n(&prevState->actuator_envelopes, __ATOMIC_RELAXED);
+            targetState->actuator_peak = __atomic_load_n(&prevState->actuator_peak, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&gState, targetState, __ATOMIC_RELEASE);
+    }
+
+    gConfig = resolved;
+    if (resolved.service_counters) {
+        __atomic_store_n(&gServiceCounters, resolved.service_counters, __ATOMIC_RELEASE);
+    }
+    if (resolved.on_endpoint_active) {
+        installEndpointActiveCallbackLocked(resolved.on_endpoint_active, resolved.on_endpoint_active_ctx);
+    }
+    const NativeIOA2Slew audioSlew = slewFromConfig(resolved);
+
+    const bool wantSpk = (plan.create_audio_mask & NATIVE_IOA2_EP_SPEAKER) != 0u;
+    const bool wantRcv = (plan.create_audio_mask & NATIVE_IOA2_EP_RECEIVER) != 0u;
+    const bool wantMic = (plan.create_audio_mask & NATIVE_IOA2_EP_MIC) != 0u;
 
     int16_t *spkBuf = wantSpk ? allocRing(0, resolved.speaker_channels) : nullptr;
     int16_t *rcvBuf = wantRcv ? allocRing(1, resolved.receiver_channels) : nullptr;
     int16_t *micBuf = wantMic ? allocRing(2, resolved.mic_channels) : nullptr;
     if ((wantSpk && !spkBuf) || (wantRcv && !rcvBuf) || (wantMic && !micBuf)) {
-        cleanupPublishFailure();
+        cleanupAudioPublishFailureLocked(prevState, plan.preserve_existing_actuator);
+        IOLockUnlock(lk);
         return ENOMEM;
     }
 
-    gState->speaker_ring = spkBuf;
-    gState->receiver_ring = rcvBuf;
-    gState->mic_ring = micBuf;
-    gState->actuator_ring = nullptr;
-    gState->wanted_route = resolved.initial_route;
-    gState->active_route = resolved.initial_route;
-    gState->speaker_volume = 100u;
-    gState->receiver_volume = 100u;
-
-    if (!gTickCall) {
-        gTickCall = thread_call_allocate(ioa2TickCallback, nullptr);
+    targetState->speaker_ring = spkBuf;
+    targetState->receiver_ring = rcvBuf;
+    targetState->mic_ring = micBuf;
+    if (!plan.preserve_existing_actuator) {
+        targetState->actuator_ring = nullptr;
     }
+    targetState->wanted_route = resolved.initial_route;
+    targetState->active_route = resolved.initial_route;
+    targetState->speaker_volume = 100u;
+    targetState->receiver_volume = 100u;
+
+    ensureTickCallAllocatedLocked();
 
     const char *mfg = resolved.manufacturer;
-    if (wantSpk) gEndpoints[0] = createEndpoint(provider, EndpointKind::Speaker, gRingMems[0], resolved.speaker_channels, mfg);
-    if (wantRcv) gEndpoints[1] = createEndpoint(provider, EndpointKind::Receiver, gRingMems[1], resolved.receiver_channels, mfg);
-    if (wantMic) gEndpoints[2] = createEndpoint(provider, EndpointKind::HPMic, gRingMems[2], resolved.mic_channels, mfg);
-    if ((wantSpk && !gEndpoints[0]) || (wantRcv && !gEndpoints[1]) || (wantMic && !gEndpoints[2])) {
+    NativeIOA2Device *epSpk = wantSpk ? createEndpoint(provider, EndpointKind::Speaker, gRingMems[0], resolved.speaker_channels, mfg, audioSlew) : nullptr;
+    NativeIOA2Device *epRcv = wantRcv ? createEndpoint(provider, EndpointKind::Receiver, gRingMems[1], resolved.receiver_channels, mfg, audioSlew) : nullptr;
+    NativeIOA2Device *epMic = wantMic ? createEndpoint(provider, EndpointKind::HPMic, gRingMems[2], resolved.mic_channels, mfg, audioSlew) : nullptr;
+    __atomic_store_n(&gEndpoints[0], epSpk, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEndpoints[1], epRcv, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEndpoints[2], epMic, __ATOMIC_RELEASE);
+    if ((wantSpk && !epSpk) || (wantRcv && !epRcv) || (wantMic && !epMic)) {
         printf("NativeIOA2: endpoint creation failed spk=%p rcv=%p mic=%p\n",
-               gEndpoints[0], gEndpoints[1], gEndpoints[2]);
-        cleanupPublishFailure();
+               epSpk, epRcv, epMic);
+        cleanupAudioPublishFailureLocked(prevState, plan.preserve_existing_actuator);
+        IOLockUnlock(lk);
         return EIO;
     }
 
-    if (resolved.enable_actuator && gActuatorOps.start) {
-        const int hapErr = gActuatorOps.start(gActuatorOps.ctx);
-        if (hapErr == 0) {
-            if (int16_t *actBuf = allocRing(3, 1u)) {
-                gState->actuator_ring = actBuf;
-                gHasActuator = true;
-                gEndpoints[3] = createEndpoint(provider, EndpointKind::Actuator, gRingMems[3], 1u, mfg);
-                if (!gEndpoints[3]) {
-                    gHasActuator = false;
-                    gState->actuator_ring = nullptr;
-                    OSSafeReleaseNULL(gRingMems[3]);
-                }
-            }
-            if (!gHasActuator) {
-                printf("NativeIOA2: Actuator endpoint creation failed\n");
-            }
-        } else {
-            printf("NativeIOA2: actuator start hook failed err=%d\n", hapErr);
+    bool actuatorCreated = false;
+    if (plan.create_actuator) {
+        if (createActuatorEndpointLocked(provider, resolved, audioSlew) == 0) {
+            actuatorCreated = true;
         }
     }
 
-    __atomic_store_n(&gState->published, 1u, __ATOMIC_RELEASE);
+    bool ahsCreated = false;
+    if (plan.create_ahs_notifier && __atomic_load_n(&gEndpoints[3], __ATOMIC_ACQUIRE) != nullptr) {
+        ahsCreated = publishAhsNotifierLocked(provider);
+    }
+
+    native_ioa2_publish_commit_audio(&gPublishState, plan.create_audio_mask, actuatorCreated, ahsCreated);
+    __atomic_store_n(&gWithdrawn, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAudioPublished, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&targetState->published, 1u, __ATOMIC_RELEASE);
     setServiceCounter(0u, 1);
-    printf("NativeIOA2: published IOAudio2Device endpoints (%s%s%s%s) ring=%u slew=%u\n",
+
+    if (__atomic_load_n(&targetState->speaker_running, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&targetState->receiver_running, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&targetState->mic_running, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&targetState->actuator_running, __ATOMIC_ACQUIRE)) {
+        armTickCall();
+    }
+
+    const bool hasAct = __atomic_load_n(&gHasActuator, __ATOMIC_ACQUIRE) != 0u;
+    printf("NativeIOA2: published IOAudio2Device endpoints (%s%s%s%s) ring=%u slew=%u ahs_notifier=%u\n",
            wantSpk ? "Speaker" : "",
            wantRcv ? (wantSpk ? ", Receiver" : "Receiver") : "",
            wantMic ? ((wantSpk || wantRcv) ? ", HPMic" : "HPMic") : "",
-           gHasActuator ? ", Actuator" : "",
+           hasAct ? (plan.preserve_existing_actuator ? ", Actuator(existing)" : ", Actuator") : "",
            unsigned(NATIVE_IOA2_RING_FRAMES),
-           unsigned(gSlew.enabled));
+           unsigned(audioSlew.enabled),
+           gAhsNotifier ? 1u : 0u);
+    IOLockUnlock(lk);
     return 0;
 }
 
@@ -974,48 +1281,65 @@ extern "C" int native_ioa2_audio_publish(const struct NativeIOA2Config *cfg) {
 }
 
 extern "C" void native_ioa2_audio_withdraw(void) {
-    __atomic_store_n(&gState->published, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gState->speaker_running, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gState->receiver_running, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gState->mic_running, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gState->actuator_running, 0u, __ATOMIC_RELEASE);
-    if (gHasActuator && gActuatorOps.cancel) {
-        gActuatorOps.cancel(gActuatorOps.ctx);
+    __atomic_store_n(&gWithdrawn, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAudioPublished, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gActuatorPublished, 0u, __ATOMIC_RELEASE);
+    NativeIOA2SharedState *st = currentState();
+    __atomic_store_n(&st->published, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->speaker_running, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->receiver_running, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->mic_running, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->actuator_running, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gHasActuator, __ATOMIC_ACQUIRE) != 0u && gActuatorCfg.ops.cancel) {
+        gActuatorCfg.ops.cancel(gActuatorCfg.ops.ctx);
     }
-    if (gTickCall) thread_call_cancel(gTickCall);
+    thread_call_t call = __atomic_load_n(&gTickCall, __ATOMIC_ACQUIRE);
+    if (call) thread_call_cancel(call);
     __atomic_store_n(&gTickArmed, 0u, __ATOMIC_RELEASE);
     setServiceCounter(0u, 0);
 }
 
 extern "C" void native_ioa2_audio_tick(void) {
-    if (!__atomic_load_n(&gState->published, __ATOMIC_ACQUIRE)) return;
+    if (!anyEndpointActive()) return;
     for (unsigned i = 0; i < 4; ++i) {
-        if (gEndpoints[i]) gEndpoints[i]->tickZeroTimeStamp();
+        if (NativeIOA2Device *ep = __atomic_load_n(&gEndpoints[i], __ATOMIC_ACQUIRE)) {
+            ep->tickZeroTimeStamp();
+        }
     }
-    if (gEndpoints[3]) gEndpoints[3]->consumeActuatorRing();
+    if (NativeIOA2Device *act = __atomic_load_n(&gEndpoints[3], __ATOMIC_ACQUIRE)) {
+        act->consumeActuatorRing();
+    }
 }
 
 extern "C" void native_ioa2_on_output_dma(uint32_t route, uint64_t dma_frames, uint64_t now_host) {
-    if (!__atomic_load_n(&gState->published, __ATOMIC_ACQUIRE)) return;
+    if (!audioEndpointsActive()) return;
     if (route == NATIVE_IOA2_ROUTE_RECEIVER) {
-        if (gEndpoints[1]) gEndpoints[1]->onHardwareDma(dma_frames, now_host);
+        if (NativeIOA2Device *ep = __atomic_load_n(&gEndpoints[1], __ATOMIC_ACQUIRE)) {
+            ep->onHardwareDma(dma_frames, now_host);
+        }
     } else if (route == NATIVE_IOA2_ROUTE_SPEAKER) {
-        if (gEndpoints[0]) gEndpoints[0]->onHardwareDma(dma_frames, now_host);
+        if (NativeIOA2Device *ep = __atomic_load_n(&gEndpoints[0], __ATOMIC_ACQUIRE)) {
+            ep->onHardwareDma(dma_frames, now_host);
+        }
     }
 }
 
 extern "C" void native_ioa2_on_input_dma(uint64_t dma_frames, uint64_t now_host) {
-    if (!__atomic_load_n(&gState->published, __ATOMIC_ACQUIRE)) return;
-    if (gEndpoints[2]) gEndpoints[2]->onHardwareDma(dma_frames, now_host);
+    if (!audioEndpointsActive()) return;
+    if (NativeIOA2Device *ep = __atomic_load_n(&gEndpoints[2], __ATOMIC_ACQUIRE)) {
+        ep->onHardwareDma(dma_frames, now_host);
+    }
 }
 
 extern "C" uint64_t native_ioa2_client_output_pos(uint32_t route) {
-    if (!__atomic_load_n(&gState->published, __ATOMIC_ACQUIRE)) return 0;
+    if (!audioEndpointsActive()) return 0;
     if (route == NATIVE_IOA2_ROUTE_RECEIVER) {
-        return gEndpoints[1] ? gEndpoints[1]->clientOutputPos() : 0;
+        NativeIOA2Device *ep = __atomic_load_n(&gEndpoints[1], __ATOMIC_ACQUIRE);
+        return ep ? ep->clientOutputPos() : 0;
     }
     if (route == NATIVE_IOA2_ROUTE_SPEAKER) {
-        return gEndpoints[0] ? gEndpoints[0]->clientOutputPos() : 0;
+        NativeIOA2Device *ep = __atomic_load_n(&gEndpoints[0], __ATOMIC_ACQUIRE);
+        return ep ? ep->clientOutputPos() : 0;
     }
     return 0;
 }

@@ -311,6 +311,165 @@ void test_config_normalization() {
     bad = {};
     bad.actuator_noise_floor = 40000u;
     assert(!native_ioa2_config_normalize(&bad, &out));
+
+    // Standalone Actuator config normalization (both ops-based and config-based)
+    assert(!native_ioa2_actuator_config_from_ops(nullptr, true, "Apple", &out));
+    NativeIOA2ActuatorOps no_start_ops = {};
+    assert(!native_ioa2_actuator_config_from_ops(&no_start_ops, true, "Apple", &out));
+    assert(!native_ioa2_actuator_config_from_ops(&ops, true, "Apple", nullptr));
+
+    assert(native_ioa2_actuator_config_from_ops(&ops, true, nullptr, &out));
+    assert(out.enable_actuator && out.actuator_ops == &ops);
+    assert(out.endpoint_mask == NATIVE_IOA2_EP_ACTUATOR);
+    assert(out.initial_route == NATIVE_IOA2_ROUTE_NONE);
+    assert(out.publish_ahs_ready);
+    assert(std::strcmp(out.manufacturer, "Apple") == 0);
+    assert(out.actuator_latency_frames == NATIVE_IOA2_DEFAULT_ACTUATOR_LATENCY_FRAMES);
+    assert(out.actuator_safety_frames == NATIVE_IOA2_DEFAULT_ACTUATOR_SAFETY_FRAMES);
+    assert(out.actuator_bucket_frames == NATIVE_IOA2_DEFAULT_ACTUATOR_BUCKET_FRAMES);
+    assert(out.actuator_noise_floor == NATIVE_IOA2_DEFAULT_ACTUATOR_NOISE_FLOOR);
+
+    assert(native_ioa2_actuator_config_from_ops(&ops, false, "Xiaomi", &out));
+    assert(!out.publish_ahs_ready && std::strcmp(out.manufacturer, "Xiaomi") == 0);
+
+    NativeIOA2Config custom_act = {};
+    custom_act.endpoint_mask = NATIVE_IOA2_EP_ACTUATOR;
+    custom_act.enable_actuator = true;
+    custom_act.actuator_ops = &ops;
+    custom_act.actuator_latency_frames = 300u;
+    custom_act.actuator_safety_frames = 192u;
+    custom_act.actuator_bucket_frames = 400u;
+    custom_act.actuator_noise_floor = 256u;
+    custom_act.publish_ahs_ready = true;
+    native_ioa2_config_set_slew_19_2mhz(&custom_act);
+    assert(native_ioa2_actuator_config_normalize(&custom_act, &out));
+    assert(out.actuator_latency_frames == 300u && out.actuator_safety_frames == 192u);
+    assert(out.actuator_bucket_frames == 400u && out.actuator_noise_floor == 256u);
+    assert(out.enable_zts_slew == 1u && out.publish_ahs_ready);
+
+    // Reject standalone actuator configs missing enable_actuator/ops or with invalid slew/noise_floor
+    NativeIOA2Config bad_act = custom_act;
+    bad_act.enable_actuator = false;
+    assert(!native_ioa2_actuator_config_normalize(&bad_act, &out));
+    bad_act = custom_act;
+    bad_act.actuator_noise_floor = 40000u;
+    assert(!native_ioa2_actuator_config_normalize(&bad_act, &out));
+    bad_act = custom_act;
+    bad_act.zts_slew_cum_extra[0] = 900u;
+    bad_act.zts_slew_cum_extra[1] = 100u;
+    assert(!native_ioa2_actuator_config_normalize(&bad_act, &out));
+}
+
+void test_publish_orders_and_ahs_notifier() {
+    MockActuator mock = {};
+    NativeIOA2ActuatorOps ops = { &mock, mock_start, mock_reset, mock_enqueue, mock_cancel };
+
+    // Order 1: Early Actuator + AHSFirmwareReadyNotifier BEFORE audio endpoints (V57AP boot path).
+    NativeIOA2PublishState st = {};
+    native_ioa2_publish_state_reset(&st);
+    assert(!native_ioa2_publish_is_tick_active(&st, false));
+
+    NativeIOA2ActuatorPublishPlan act_plan = {};
+    assert(native_ioa2_publish_plan_actuator(&st, true, &act_plan));
+    assert(act_plan.create_actuator && act_plan.create_ahs_notifier);
+    assert(ops.start(ops.ctx) == 0 && mock.starts == 1);
+    native_ioa2_publish_commit_actuator(&st, true, true);
+    assert(st.actuator_published && st.ahs_notifier_published && !st.audio_published);
+    // Tick loop must already be active for Actuator before Speaker/Receiver/HPMic exist!
+    assert(native_ioa2_publish_is_tick_active(&st, false));
+    assert(!native_ioa2_publish_is_tick_active(&st, true));
+
+    // Repeated early actuator call is an idempotent no-op (must not recreate Actuator or AHS notifier).
+    assert(native_ioa2_publish_plan_actuator(&st, true, &act_plan));
+    assert(!act_plan.create_actuator && !act_plan.create_ahs_notifier);
+
+    // Subsequent audio publish preserves existing Actuator & AHSFirmwareReadyNotifier untouched.
+    NativeIOA2Config audio_in = {};
+    audio_in.endpoint_mask = NATIVE_IOA2_EP_SPEAKER | NATIVE_IOA2_EP_RECEIVER | NATIVE_IOA2_EP_MIC;
+    audio_in.enable_actuator = true;
+    audio_in.actuator_ops = &ops;
+    audio_in.publish_ahs_ready = true;
+    NativeIOA2Config audio_cfg = {};
+    assert(native_ioa2_config_normalize(&audio_in, &audio_cfg));
+
+    NativeIOA2AudioPublishPlan aud_plan = {};
+    assert(native_ioa2_publish_plan_audio(&st, &audio_cfg, &aud_plan));
+    assert(!aud_plan.already_published);
+    assert(aud_plan.create_audio_mask == NATIVE_IOA2_EP_ALL);
+    assert(aud_plan.preserve_existing_actuator);
+    assert(!aud_plan.create_actuator);
+    assert(!aud_plan.create_ahs_notifier);
+    native_ioa2_publish_commit_audio(&st, aud_plan.create_audio_mask, false, false);
+    assert(st.audio_published && st.actuator_published && st.ahs_notifier_published);
+    assert(mock.starts == 1); // ops.start() was never called a second time
+
+    // Second audio publish call is an idempotent no-op.
+    assert(native_ioa2_publish_plan_audio(&st, &audio_cfg, &aud_plan));
+    assert(aud_plan.already_published && aud_plan.create_audio_mask == 0u);
+    assert(!aud_plan.create_actuator && !aud_plan.create_ahs_notifier);
+    assert(aud_plan.preserve_existing_actuator);
+
+    // Order 2: Early Actuator published WITHOUT AHS notifier, then audio requests publish_ahs_ready=true.
+    native_ioa2_publish_state_reset(&st);
+    assert(native_ioa2_publish_plan_actuator(&st, false, &act_plan));
+    assert(act_plan.create_actuator && !act_plan.create_ahs_notifier);
+    native_ioa2_publish_commit_actuator(&st, true, false);
+    assert(native_ioa2_publish_plan_audio(&st, &audio_cfg, &aud_plan));
+    assert(!aud_plan.already_published);
+    assert(aud_plan.preserve_existing_actuator);
+    assert(!aud_plan.create_actuator);
+    assert(aud_plan.create_ahs_notifier); // upgrades existing Actuator with AHSFirmwareReadyNotifier
+    native_ioa2_publish_commit_audio(&st, aud_plan.create_audio_mask, false, true);
+    assert(st.audio_published && st.actuator_published && st.ahs_notifier_published);
+
+    // Order 3: Audio publishes FIRST while haptics probe is still pending (start fails -19),
+    // then haptics finishes later and calls publish_actuator_ops().
+    native_ioa2_publish_state_reset(&st);
+    mock.start_rc = -19;
+    assert(native_ioa2_publish_plan_audio(&st, &audio_cfg, &aud_plan));
+    assert(!aud_plan.already_published && !aud_plan.preserve_existing_actuator);
+    assert(aud_plan.create_actuator && aud_plan.create_ahs_notifier);
+    assert(ops.start(ops.ctx) == -19);
+    // Actuator failed -> audio commits without actuator or AHS notifier.
+    native_ioa2_publish_commit_audio(&st, aud_plan.create_audio_mask, false, false);
+    assert(st.audio_published && !st.actuator_published && !st.ahs_notifier_published);
+    assert(native_ioa2_publish_is_tick_active(&st, false));
+
+    // Late haptics probe completes -> standalone actuator publish succeeds and registers AHS notifier.
+    mock.start_rc = 0;
+    assert(native_ioa2_publish_plan_actuator(&st, true, &act_plan));
+    assert(act_plan.create_actuator && act_plan.create_ahs_notifier);
+    assert(ops.start(ops.ctx) == 0);
+    native_ioa2_publish_commit_actuator(&st, true, true);
+    assert(st.audio_published && st.actuator_published && st.ahs_notifier_published);
+
+    // Order 4: Normal single-call backward-compatible publish (no early actuator API used).
+    native_ioa2_publish_state_reset(&st);
+    assert(native_ioa2_publish_plan_audio(&st, &audio_cfg, &aud_plan));
+    assert(!aud_plan.already_published && !aud_plan.preserve_existing_actuator);
+    assert(aud_plan.create_audio_mask == NATIVE_IOA2_EP_ALL);
+    assert(aud_plan.create_actuator && aud_plan.create_ahs_notifier);
+    native_ioa2_publish_commit_audio(&st, aud_plan.create_audio_mask, true, true);
+    assert(st.audio_published && st.actuator_published && st.ahs_notifier_published);
+
+    // Order 5: Audio-only board (no actuator, even if publish_ahs_ready were set) skips AHS notifier.
+    native_ioa2_publish_state_reset(&st);
+    NativeIOA2Config no_act_in = {};
+    no_act_in.endpoint_mask = NATIVE_IOA2_EP_SPEAKER | NATIVE_IOA2_EP_MIC;
+    no_act_in.publish_ahs_ready = true;
+    NativeIOA2Config no_act_cfg = {};
+    assert(native_ioa2_config_normalize(&no_act_in, &no_act_cfg));
+    assert(native_ioa2_publish_plan_audio(&st, &no_act_cfg, &aud_plan));
+    assert(!aud_plan.create_actuator && !aud_plan.create_ahs_notifier);
+    assert(aud_plan.create_audio_mask == (NATIVE_IOA2_EP_SPEAKER | NATIVE_IOA2_EP_MIC));
+
+    // Null-guard checks
+    assert(!native_ioa2_publish_plan_actuator(nullptr, true, &act_plan));
+    assert(!native_ioa2_publish_plan_actuator(&st, true, nullptr));
+    assert(!native_ioa2_publish_plan_audio(nullptr, &audio_cfg, &aud_plan));
+    assert(!native_ioa2_publish_plan_audio(&st, nullptr, &aud_plan));
+    assert(!native_ioa2_publish_plan_audio(&st, &audio_cfg, nullptr));
+    assert(!native_ioa2_publish_is_tick_active(nullptr, false));
 }
 
 void test_clock_dma_jitter_clamp() {
@@ -455,6 +614,7 @@ int main() {
     test_clock_stall_dma_resync();
     test_actuator_consume();
     test_config_normalization();
+    test_publish_orders_and_ahs_notifier();
     std::printf("test_native_ioa2: ALL PASSED (ring=%u, rate=%u)\n",
                 unsigned(NATIVE_IOA2_RING_FRAMES), unsigned(NATIVE_IOA2_RATE));
     return 0;

@@ -15,5 +15,11 @@ int native_ioa2_c11_header_check(void) {
     if (native_ioa2_volume_q15(100u) != 32768u) return 7;
     if (NATIVE_IOA2_RING_FRAMES != 8192u) return 8;
     if (NATIVE_IOA2_RING_PAGE_BYTES != 16384u) return 9;
+    // Compile-time C11 prototype verification for early/standalone Actuator APIs (unevaluated sizeof).
+    if (sizeof(native_ioa2_audio_publish_actuator_ops(NULL, true, "Apple")) != sizeof(int)) return 10;
+    if (sizeof(native_ioa2_audio_publish_actuator(&cfg)) != sizeof(int)) return 11;
+    struct NativeIOA2PublishState ps;
+    native_ioa2_publish_state_reset(&ps);
+    if (native_ioa2_publish_is_tick_active(&ps, false)) return 12;
     return 0;
 }

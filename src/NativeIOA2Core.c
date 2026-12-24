@@ -154,6 +154,128 @@ bool native_ioa2_config_normalize(const struct NativeIOA2Config *in,
     return true;
 }
 
+bool native_ioa2_actuator_config_normalize(const struct NativeIOA2Config *in,
+                                           struct NativeIOA2Config *out) {
+    if (!in || !out) return false;
+    if (!in->enable_actuator || !in->actuator_ops || !in->actuator_ops->start) {
+        return false;
+    }
+    native_ioa2_config_init_defaults(out);
+    out->endpoint_mask = NATIVE_IOA2_EP_ACTUATOR;
+    out->initial_route = NATIVE_IOA2_ROUTE_NONE;
+
+    if (in->enable_zts_slew != 0u) {
+        const uint32_t e0 = in->zts_slew_cum_extra[0];
+        const uint32_t e1 = in->zts_slew_cum_extra[1];
+        const uint32_t e2 = in->zts_slew_cum_extra[2];
+        if (e0 > e1 || e1 > e2 || e2 > kNativeIOA2MaxSlewExtra) return false;
+        out->enable_zts_slew = 1u;
+        out->zts_slew_cum_extra[0] = e0;
+        out->zts_slew_cum_extra[1] = e1;
+        out->zts_slew_cum_extra[2] = e2;
+    }
+
+    if (in->actuator_latency_frames != 0u) out->actuator_latency_frames = in->actuator_latency_frames;
+    if (in->actuator_safety_frames != 0u) out->actuator_safety_frames = in->actuator_safety_frames;
+    if (in->actuator_bucket_frames != 0u) out->actuator_bucket_frames = in->actuator_bucket_frames;
+    if (in->actuator_noise_floor != 0u) {
+        if (in->actuator_noise_floor > kNativeIOA2MaxNoiseFloor) return false;
+        out->actuator_noise_floor = in->actuator_noise_floor;
+    }
+
+    out->enable_actuator = true;
+    out->actuator_ops = in->actuator_ops;
+    if (in->manufacturer && in->manufacturer[0] != '\0') {
+        out->manufacturer = in->manufacturer;
+    }
+    out->service_counters = in->service_counters;
+    out->on_endpoint_active = in->on_endpoint_active;
+    out->on_endpoint_active_ctx = in->on_endpoint_active_ctx;
+    out->publish_ahs_ready = in->publish_ahs_ready;
+    return true;
+}
+
+bool native_ioa2_actuator_config_from_ops(const struct NativeIOA2ActuatorOps *ops,
+                                          bool publish_ahs_ready,
+                                          const char *manufacturer,
+                                          struct NativeIOA2Config *out) {
+    if (!ops || !ops->start || !out) return false;
+    struct NativeIOA2Config cfg;
+    native_ioa2_config_init_defaults(&cfg);
+    cfg.endpoint_mask = NATIVE_IOA2_EP_ACTUATOR;
+    cfg.enable_actuator = true;
+    cfg.actuator_ops = ops;
+    cfg.publish_ahs_ready = publish_ahs_ready;
+    cfg.manufacturer = manufacturer;
+    return native_ioa2_actuator_config_normalize(&cfg, out);
+}
+
+void native_ioa2_publish_state_reset(struct NativeIOA2PublishState *st) {
+    if (!st) return;
+    st->audio_published = false;
+    st->actuator_published = false;
+    st->ahs_notifier_published = false;
+    st->audio_endpoint_mask = 0u;
+}
+
+bool native_ioa2_publish_plan_actuator(const struct NativeIOA2PublishState *st,
+                                       bool publish_ahs_ready,
+                                       struct NativeIOA2ActuatorPublishPlan *plan) {
+    if (!st || !plan) return false;
+    plan->create_actuator = !st->actuator_published;
+    plan->create_ahs_notifier = publish_ahs_ready && !st->ahs_notifier_published;
+    return true;
+}
+
+void native_ioa2_publish_commit_actuator(struct NativeIOA2PublishState *st,
+                                         bool actuator_created,
+                                         bool ahs_created) {
+    if (!st) return;
+    if (actuator_created) st->actuator_published = true;
+    if (ahs_created) st->ahs_notifier_published = true;
+}
+
+bool native_ioa2_publish_plan_audio(const struct NativeIOA2PublishState *st,
+                                    const struct NativeIOA2Config *resolved,
+                                    struct NativeIOA2AudioPublishPlan *plan) {
+    if (!st || !resolved || !plan) return false;
+    if (st->audio_published) {
+        plan->already_published = true;
+        plan->create_audio_mask = 0u;
+        plan->create_actuator = false;
+        plan->create_ahs_notifier = false;
+        plan->preserve_existing_actuator = st->actuator_published;
+        return true;
+    }
+    const bool want_actuator =
+        resolved->enable_actuator && resolved->actuator_ops && resolved->actuator_ops->start;
+    plan->already_published = false;
+    plan->create_audio_mask = resolved->endpoint_mask & NATIVE_IOA2_EP_ALL;
+    plan->preserve_existing_actuator = st->actuator_published;
+    plan->create_actuator = want_actuator && !st->actuator_published;
+    plan->create_ahs_notifier =
+        resolved->publish_ahs_ready && !st->ahs_notifier_published &&
+        (st->actuator_published || plan->create_actuator);
+    return true;
+}
+
+void native_ioa2_publish_commit_audio(struct NativeIOA2PublishState *st,
+                                      uint32_t created_audio_mask,
+                                      bool actuator_created,
+                                      bool ahs_created) {
+    if (!st) return;
+    st->audio_published = true;
+    st->audio_endpoint_mask = created_audio_mask & NATIVE_IOA2_EP_ALL;
+    if (actuator_created) st->actuator_published = true;
+    if (ahs_created) st->ahs_notifier_published = true;
+}
+
+bool native_ioa2_publish_is_tick_active(const struct NativeIOA2PublishState *st,
+                                        bool withdrawn) {
+    if (!st || withdrawn) return false;
+    return st->audio_published || st->actuator_published;
+}
+
 static uint64_t gcd64(uint64_t a, uint64_t b) {
     while (b != 0u) {
         const uint64_t t = a % b;
