@@ -61,11 +61,16 @@ void native_ioa2_config_init_defaults(struct NativeIOA2Config *cfg) {
 
 void native_ioa2_config_set_slew_19_2mhz(struct NativeIOA2Config *cfg) {
     if (!cfg) return;
-    // +716 (470 tpf), +410 (440 tpf), +154 (415 tpf), then exact 400 tpf @ 48 kHz / 19.2 MHz.
+    // Target 470 -> 440 -> 415 -> exact 400 ticks/frame @ 48 kHz / 19.2 MHz across 3 wraps,
+    // scaled proportionally to NATIVE_IOA2_RING_FRAMES.
+    // At 8192 frames: +1434 (470 tpf), +819 (440 tpf), +307 (415 tpf) -> {1434, 2253, 2560}.
+    const uint32_t e0 = (uint32_t)((70u * (uint64_t)NATIVE_IOA2_RING_FRAMES + 200u) / 400u);
+    const uint32_t e1 = (uint32_t)((40u * (uint64_t)NATIVE_IOA2_RING_FRAMES + 200u) / 400u);
+    const uint32_t e2 = (uint32_t)((15u * (uint64_t)NATIVE_IOA2_RING_FRAMES + 200u) / 400u);
     cfg->enable_zts_slew = 1u;
-    cfg->zts_slew_cum_extra[0] = 716u;
-    cfg->zts_slew_cum_extra[1] = 1126u;
-    cfg->zts_slew_cum_extra[2] = 1280u;
+    cfg->zts_slew_cum_extra[0] = e0;
+    cfg->zts_slew_cum_extra[1] = e0 + e1;
+    cfg->zts_slew_cum_extra[2] = e0 + e1 + e2;
 }
 
 bool native_ioa2_config_normalize(const struct NativeIOA2Config *in,
@@ -251,6 +256,36 @@ void native_ioa2_clock_reset(struct NativeIOA2ClockState *st, uint64_t now_host)
     st->prev_dma_host = now_host;
     st->last_dma_host = 0u;
     st->dma_active = false;
+    st->dma_raw_base = 0u;
+    st->dma_eff_base = 0u;
+    st->dma_needs_resync = false;
+}
+
+void native_ioa2_clock_resync_dma(struct NativeIOA2ClockState *st,
+                                  const struct NativeIOA2Timebase *tb,
+                                  const struct NativeIOA2Slew *slew,
+                                  uint64_t dma_frames, uint64_t now_host) {
+    if (!st || !now_host || now_host < st->anchor_host) return;
+    const uint64_t cur_wrap_hw = native_ioa2_slew_target_hw_frames(st->wrap_count, slew);
+    uint64_t eff_frames = dma_frames;
+    if (tb && tb->ticks_num && tb->ticks_den) {
+        const uint64_t since_wrap =
+            now_host > st->last_status_host
+                ? native_ioa2_ticks_to_frames(now_host - st->last_status_host, tb)
+                : 0u;
+        eff_frames = (since_wrap <= UINT64_MAX - cur_wrap_hw)
+                         ? (cur_wrap_hw + since_wrap)
+                         : UINT64_MAX;
+    } else if (eff_frames < cur_wrap_hw) {
+        eff_frames = cur_wrap_hw;
+    }
+    st->dma_raw_base = dma_frames;
+    st->dma_eff_base = eff_frames;
+    st->prev_dma_frames = eff_frames;
+    st->prev_dma_host = now_host;
+    st->last_dma_host = now_host;
+    st->dma_active = true;
+    st->dma_needs_resync = false;
 }
 
 bool native_ioa2_clock_on_dma_clamped(struct NativeIOA2ClockState *st,
@@ -260,8 +295,20 @@ bool native_ioa2_clock_on_dma_clamped(struct NativeIOA2ClockState *st,
                                       uint64_t *out_sample_time, uint64_t *out_host_time) {
     if (!st || !now_host || !out_sample_time || !out_host_time) return false;
     if (now_host < st->anchor_host) return false;
-    if (!st->dma_active || dma_frames < st->prev_dma_frames || now_host < st->prev_dma_host) {
-        st->prev_dma_frames = dma_frames;
+    if (st->dma_needs_resync || dma_frames < st->dma_raw_base) {
+        native_ioa2_clock_resync_dma(st, tb, slew, dma_frames, now_host);
+        return false;
+    }
+    const uint64_t raw_delta = dma_frames - st->dma_raw_base;
+    const uint64_t eff_frames = (raw_delta <= UINT64_MAX - st->dma_eff_base)
+                                    ? (st->dma_eff_base + raw_delta)
+                                    : UINT64_MAX;
+    if (st->dma_active && eff_frames < st->prev_dma_frames) {
+        native_ioa2_clock_resync_dma(st, tb, slew, dma_frames, now_host);
+        return false;
+    }
+    if (!st->dma_active || now_host < st->prev_dma_host) {
+        st->prev_dma_frames = eff_frames;
         st->prev_dma_host = now_host;
         st->last_dma_host = now_host;
         st->dma_active = true;
@@ -272,19 +319,19 @@ bool native_ioa2_clock_on_dma_clamped(struct NativeIOA2ClockState *st,
     const uint64_t max_wraps = (UINT64_MAX / NATIVE_IOA2_RING_FRAMES) - 4u;
     const uint64_t next_wrap = st->wrap_count + 1u;
     if (st->wrap_count < max_wraps &&
-        dma_frames >= native_ioa2_slew_target_hw_frames(next_wrap, slew) &&
-        dma_frames > st->prev_dma_frames) {
+        eff_frames >= native_ioa2_slew_target_hw_frames(next_wrap, slew) &&
+        eff_frames > st->prev_dma_frames) {
         uint64_t wraps = next_wrap;
         while (wraps < max_wraps &&
-               dma_frames >= native_ioa2_slew_target_hw_frames(wraps + 1u, slew)) {
+               eff_frames >= native_ioa2_slew_target_hw_frames(wraps + 1u, slew)) {
             ++wraps;
         }
         const uint64_t target_hw = native_ioa2_slew_target_hw_frames(wraps, slew);
         const uint64_t target_sample = wraps * (uint64_t)NATIVE_IOA2_RING_FRAMES;
         uint64_t wrap_host = now_host;
-        if (target_hw > st->prev_dma_frames && target_hw <= dma_frames &&
+        if (target_hw > st->prev_dma_frames && target_hw <= eff_frames &&
             now_host >= st->prev_dma_host) {
-            const uint64_t df = dma_frames - st->prev_dma_frames;
+            const uint64_t df = eff_frames - st->prev_dma_frames;
             const uint64_t dt = now_host - st->prev_dma_host;
             const uint64_t step = target_hw - st->prev_dma_frames;
             wrap_host = st->prev_dma_host + muldiv64_floor(dt, step, df);
@@ -295,7 +342,7 @@ bool native_ioa2_clock_on_dma_clamped(struct NativeIOA2ClockState *st,
             const uint64_t step_hw = target_hw > prev_hw ? (target_hw - prev_hw) : 0u;
             const uint64_t expected_ticks = native_ioa2_frames_to_ticks(step_hw, tb);
             const uint64_t expected_host = st->last_status_host + expected_ticks;
-            const uint64_t max_delta = expected_ticks / 500u; // +/-0.2% (+/-170 us/wrap, +/-2000 ppm)
+            const uint64_t max_delta = expected_ticks / 500u; // +/-0.2% (+/-2000 ppm per wrap)
             if (max_delta > 0u) {
                 if (wrap_host > expected_host + max_delta) {
                     wrap_host = expected_host + max_delta;
@@ -314,7 +361,7 @@ bool native_ioa2_clock_on_dma_clamped(struct NativeIOA2ClockState *st,
         emitted = true;
     }
 
-    st->prev_dma_frames = dma_frames;
+    st->prev_dma_frames = eff_frames;
     st->prev_dma_host = now_host;
     st->last_dma_host = now_host;
     return emitted;
@@ -357,6 +404,8 @@ bool native_ioa2_clock_tick(struct NativeIOA2ClockState *st,
     if (host_time > now_host) host_time = now_host;
     if (host_time <= st->last_status_host) host_time = st->last_status_host + 1u;
     st->last_status_host = host_time;
+    st->dma_active = false;
+    st->dma_needs_resync = true;
     *out_sample_time = sample_time;
     *out_host_time = host_time;
     return true;
