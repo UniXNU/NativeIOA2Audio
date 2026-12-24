@@ -114,12 +114,22 @@ void test_slew_math() {
         cfg.enable_zts_slew,
         { cfg.zts_slew_cum_extra[0], cfg.zts_slew_cum_extra[1], cfg.zts_slew_cum_extra[2] },
     };
+    const uint64_t e0 = (70u * R + 200u) / 400u;
+    const uint64_t e1 = e0 + (40u * R + 200u) / 400u;
+    const uint64_t e2 = e1 + (15u * R + 200u) / 400u;
     assert(native_ioa2_slew_target_hw_frames(0, &on) == 0u);
-    assert(native_ioa2_slew_target_hw_frames(1, &on) == R + 716u);
-    assert(native_ioa2_slew_target_hw_frames(2, &on) == 2u * R + 1126u);
-    assert(native_ioa2_slew_target_hw_frames(3, &on) == 3u * R + 1280u);
-    assert(native_ioa2_slew_target_hw_frames(4, &on) == 4u * R + 1280u);
-    assert(native_ioa2_slew_target_hw_frames(100, &on) == 100u * R + 1280u);
+    assert(native_ioa2_slew_target_hw_frames(1, &on) == R + e0);
+    assert(native_ioa2_slew_target_hw_frames(2, &on) == 2u * R + e1);
+    assert(native_ioa2_slew_target_hw_frames(3, &on) == 3u * R + e2);
+    assert(native_ioa2_slew_target_hw_frames(4, &on) == 4u * R + e2);
+    assert(native_ioa2_slew_target_hw_frames(100, &on) == 100u * R + e2);
+    // Verify 470 -> 440 -> 415 -> 400 ticks/frame slew curve at 19.2 MHz / 48 kHz
+    const double tpf1 = static_cast<double>(R + e0) * 400.0 / static_cast<double>(R);
+    const double tpf2 = static_cast<double>(R + (e1 - e0)) * 400.0 / static_cast<double>(R);
+    const double tpf3 = static_cast<double>(R + (e2 - e1)) * 400.0 / static_cast<double>(R);
+    assert(std::fabs(tpf1 - 470.0) < 0.2);
+    assert(std::fabs(tpf2 - 440.0) < 0.2);
+    assert(std::fabs(tpf3 - 415.0) < 0.2);
 
     // Exact inverse at every wrap boundary and monotonic across [0, 5*R]
     for (uint64_t w = 0; w <= 10; ++w) {
@@ -135,6 +145,7 @@ void test_slew_math() {
 }
 
 void test_clock_dma_and_fallback() {
+    const uint64_t R = NATIVE_IOA2_RING_FRAMES;
     NativeIOA2Timebase tb = {};
     assert(native_ioa2_timebase_init(NATIVE_IOA2_RATE, 625, 12, &tb)); // 400 ticks/frame
     NativeIOA2Slew slew = { 0u, { 0u, 0u, 0u } };
@@ -143,41 +154,43 @@ void test_clock_dma_and_fallback() {
 
     native_ioa2_clock_reset(&ck, 1000000u);
     // Before wrap 1: fallback tick does not emit
-    assert(!native_ioa2_clock_tick(&ck, &tb, &slew, 1000000u + 4095u * 400u, &st, &ht));
+    assert(!native_ioa2_clock_tick(&ck, &tb, &slew, 1000000u + (R - 1u) * 400u, &st, &ht));
     // Exact wrap 1 via fallback tick (no DMA yet)
-    assert(native_ioa2_clock_tick(&ck, &tb, &slew, 1000000u + 4096u * 400u + 50u, &st, &ht));
-    assert(st == 4096u);
-    assert(ht == 1000000u + 4096u * 400u);
+    assert(native_ioa2_clock_tick(&ck, &tb, &slew, 1000000u + R * 400u + 50u, &st, &ht));
+    assert(st == R);
+    assert(ht == 1000000u + R * 400u);
 
     // DMA first sample activates DMA without emitting
-    const uint64_t t_dma0 = 1000000u + 8000u * 400u;
-    assert(!native_ioa2_clock_on_dma(&ck, &slew, 8000u, t_dma0, &st, &ht));
+    const uint64_t f_dma0 = 2u * R - 192u;
+    const uint64_t t_dma0 = 1000000u + f_dma0 * 400u;
+    assert(!native_ioa2_clock_on_dma(&ck, &slew, f_dma0, t_dma0, &st, &ht));
     assert(ck.dma_active);
 
     // Fallback tick suppressed while DMA active within 250 ms (12000 frames)
     assert(!native_ioa2_clock_tick(&ck, &tb, &slew, t_dma0 + 11999u * 400u, &st, &ht));
 
-    // DMA crosses wrap 2 (8192) halfway between 8000 and 8384
+    // DMA crosses wrap 2 (2*R) halfway between 2*R - 192 and 2*R + 192
     const uint64_t t_dma1 = t_dma0 + 384u * 400u;
-    assert(native_ioa2_clock_on_dma(&ck, &slew, 8384u, t_dma1, &st, &ht));
-    assert(st == 8192u);
+    assert(native_ioa2_clock_on_dma(&ck, &slew, 2u * R + 192u, t_dma1, &st, &ht));
+    assert(st == 2u * R);
     assert(ht == t_dma0 + 192u * 400u);
 
     // Cross wrap 3 right at t_dma2, then cross wrap 4 at the exact same timestamp:
     // strictly monotonic host time must bump by +1 tick.
-    const uint64_t t_dma2 = t_dma1 + 3904u * 400u;
-    assert(native_ioa2_clock_on_dma(&ck, &slew, 12288u, t_dma2, &st, &ht));
-    assert(st == 12288u && ht == t_dma2);
-    assert(native_ioa2_clock_on_dma(&ck, &slew, 16384u, t_dma2, &st, &ht));
-    assert(st == 16384u && ht == t_dma2 + 1u);
+    const uint64_t t_dma2 = t_dma1 + (R - 192u) * 400u;
+    assert(native_ioa2_clock_on_dma(&ck, &slew, 3u * R, t_dma2, &st, &ht));
+    assert(st == 3u * R && ht == t_dma2);
+    assert(native_ioa2_clock_on_dma(&ck, &slew, 4u * R, t_dma2, &st, &ht));
+    assert(st == 4u * R && ht == t_dma2 + 1u);
 
     // Backwards DMA counter resets latch without emitting
     assert(!native_ioa2_clock_on_dma(&ck, &slew, 100u, ht + 100u, &st, &ht));
 
     // After >= 250 ms DMA idle, fallback tick resumes and catches up multi-wrap
-    const uint64_t t_idle = ht + 12000u * 400u + 1000u;
+    const uint64_t idle_frames = (3u * R > 12000u) ? (3u * R) : 12000u;
+    const uint64_t t_idle = ht + idle_frames * 400u + 1000u;
     assert(native_ioa2_clock_tick(&ck, &tb, &slew, t_idle, &st, &ht));
-    assert(st >= 20480u);
+    assert(st >= 5u * R);
     assert(ht <= t_idle);
 }
 
@@ -301,7 +314,8 @@ void test_config_normalization() {
 }
 
 void test_clock_dma_jitter_clamp() {
-    // 24 MHz timebase: 500 ticks/frame, 4096 frames = 2,048,000 ticks (+/-0.2% = +/-4096 ticks).
+    // 24 MHz timebase: 500 ticks/frame, R frames = R*500 ticks (+/-0.2% = +/-R ticks).
+    const uint64_t R = NATIVE_IOA2_RING_FRAMES;
     NativeIOA2Timebase tb = {};
     assert(native_ioa2_timebase_init(NATIVE_IOA2_RATE, 125u, 3u, &tb));
     const NativeIOA2Slew no_slew = { 0u, { 0u, 0u, 0u } };
@@ -311,24 +325,122 @@ void test_clock_dma_jitter_clamp() {
     native_ioa2_clock_reset(&st, t0);
 
     uint64_t s = 0, h = 0;
-    // Prime DMA at frame 3840 (nominal time t0 + 3840*500).
-    assert(!native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 3840u, t0 + 3840ULL * 500ULL, &s, &h));
-    // Simulate a +8 ms (+192,000 ticks) GLINK/scheduler spike on wrap 1 (frame 4320).
-    assert(native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 4320u,
-                                            t0 + 4320ULL * 500ULL + 192000ULL, &s, &h));
-    const uint64_t expected_w1 = t0 + 4096ULL * 500ULL;
-    const uint64_t max_delta = (4096ULL * 500ULL) / 500u; // 4096 ticks
-    assert(s == 4096u);
+    // Prime DMA at frame R - 256 (nominal time t0 + (R - 256)*500).
+    assert(!native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, R - 256u,
+                                            t0 + (R - 256u) * 500ULL, &s, &h));
+    // Simulate a +8 ms (+192,000 ticks) GLINK/scheduler spike on wrap 1 (frame R + 224).
+    assert(native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, R + 224u,
+                                            t0 + (R + 224u) * 500ULL + 192000ULL, &s, &h));
+    const uint64_t expected_w1 = t0 + R * 500ULL;
+    const uint64_t max_delta = (R * 500ULL) / 500u; // R ticks (+/-0.2%)
+    assert(s == R);
     assert(h == expected_w1 + max_delta);
 
-    // Small +500 ppm crystal drift (+1024 ticks) passes through unclamped.
+    // Small +500 ppm crystal drift (+(R/4) ticks) passes through unclamped.
     const uint64_t w1_host = h;
-    assert(!native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 7680u,
-                                             w1_host + (7680ULL - 4096ULL) * 500ULL + 800ULL, &s, &h));
-    assert(native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 8192u,
-                                            w1_host + 4096ULL * 500ULL + 1024ULL, &s, &h));
-    assert(s == 8192u);
-    assert(h == w1_host + 4096ULL * 500ULL + 1024ULL);
+    const uint64_t drift = R / 4u;
+    assert(!native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 2u * R - 512u,
+                                             w1_host + (R - 512u) * 500ULL + (drift * 3u) / 4u, &s, &h));
+    assert(native_ioa2_clock_on_dma_clamped(&st, &tb, &no_slew, 2u * R,
+                                            w1_host + R * 500ULL + drift, &s, &h));
+    assert(s == 2u * R);
+    assert(h == w1_host + R * 500ULL + drift);
+}
+
+void test_clock_stall_dma_resync() {
+    const uint64_t R = NATIVE_IOA2_RING_FRAMES;
+    // 1. 24 MHz (500 tpf): active DMA -> 500 ms stall -> wall-clock fallback advances wraps
+    //    -> DMA resumes with stale frame counter far behind wrap_count -> must resync and emit
+    //    the very next wrap on phase (never stranded!).
+    NativeIOA2Timebase tb24 = {};
+    assert(native_ioa2_timebase_init(NATIVE_IOA2_RATE, 125u, 3u, &tb24));
+    const NativeIOA2Slew no_slew = { 0u, { 0u, 0u, 0u } };
+    NativeIOA2ClockState st = {};
+    const uint64_t t0 = 50000000ULL;
+    native_ioa2_clock_reset(&st, t0);
+
+    uint64_t s = 0, h = 0;
+    // Prime and advance through wrap 1 via DMA.
+    assert(!native_ioa2_clock_on_dma_clamped(&st, &tb24, &no_slew, R - 480u,
+                                            t0 + (R - 480u) * 500ULL, &s, &h));
+    assert(native_ioa2_clock_on_dma_clamped(&st, &tb24, &no_slew, R + 480u,
+                                            t0 + (R + 480u) * 500ULL, &s, &h));
+    assert(s == R && h == t0 + R * 500ULL);
+    assert(st.wrap_count == 1u);
+
+    // >500 ms (25000 frames) stall with no DMA callbacks -> crosses wraps 2, 3, and 4.
+    const uint64_t stall_frames = 25000u;
+    const uint64_t t_stall = t0 + (R + 480u + stall_frames) * 500ULL;
+    assert(native_ioa2_clock_tick(&st, &tb24, &no_slew, t_stall, &s, &h));
+    const uint64_t fallback_wraps = st.wrap_count;
+    assert(fallback_wraps >= 4u);
+    assert(s == fallback_wraps * R);
+    assert(h == t0 + fallback_wraps * R * 500ULL);
+    assert(st.dma_needs_resync && !st.dma_active);
+
+    // DMA resumes 480 frames later, still carrying the stale pre-stall counter (R + 960),
+    // which is ~24000 frames behind target_hw(fallback_wraps + 1).
+    uint64_t raw_dma = R + 960u;
+    uint64_t wall_frames = R + 480u + stall_frames + 480u;
+    assert(!native_ioa2_clock_on_dma_clamped(&st, &tb24, &no_slew, raw_dma,
+                                            t0 + wall_frames * 500ULL, &s, &h));
+    assert(st.dma_active && !st.dma_needs_resync);
+
+    // Step DMA in 480-frame (10 ms) periods; must emit wrap (fallback_wraps + 1) on exact phase
+    // within <= 1 ring (never waiting 24000+ frames!).
+    bool resumed_emit = false;
+    for (uint32_t step = 0; step < 32u && !resumed_emit; ++step) {
+        raw_dma += 480u;
+        wall_frames += 480u;
+        if (native_ioa2_clock_on_dma_clamped(&st, &tb24, &no_slew, raw_dma,
+                                             t0 + wall_frames * 500ULL, &s, &h)) {
+            resumed_emit = true;
+            assert(s == (fallback_wraps + 1u) * R);
+            assert(h == t0 + (fallback_wraps + 1u) * R * 500ULL);
+        }
+    }
+    assert(resumed_emit);
+
+    // 2. Unclamped legacy path (tb == NULL): stale DMA resumes after fallback and emits after 1 ring.
+    NativeIOA2ClockState st_null = {};
+    native_ioa2_clock_reset(&st_null, t0);
+    assert(native_ioa2_clock_tick(&st_null, &tb24, &no_slew, t0 + (3u * R + 200u) * 500ULL, &s, &h));
+    assert(st_null.wrap_count == 3u && st_null.dma_needs_resync);
+    // Resume with raw dma_frames = 480 (< 3*R): resync clamps eff_base up to 3*R.
+    assert(!native_ioa2_clock_on_dma(&st_null, &no_slew, 480u, t0 + (3u * R + 680u) * 500ULL, &s, &h));
+    assert(native_ioa2_clock_on_dma(&st_null, &no_slew, 480u + R, t0 + (4u * R + 680u) * 500ULL, &s, &h));
+    assert(s == 4u * R);
+
+    // 3. Explicit native_ioa2_clock_resync_dma() with 19.2 MHz ZTS slew enabled + mid-stream backwards reset.
+    NativeIOA2Timebase tb19 = {};
+    assert(native_ioa2_timebase_init(NATIVE_IOA2_RATE, 625u, 12u, &tb19)); // 400 tpf
+    NativeIOA2Config cfg = {};
+    native_ioa2_config_init_defaults(&cfg);
+    native_ioa2_config_set_slew_19_2mhz(&cfg);
+    const NativeIOA2Slew slew19 = {
+        cfg.enable_zts_slew,
+        { cfg.zts_slew_cum_extra[0], cfg.zts_slew_cum_extra[1], cfg.zts_slew_cum_extra[2] },
+    };
+    NativeIOA2ClockState st19 = {};
+    native_ioa2_clock_reset(&st19, t0);
+    const uint64_t w2_hw = native_ioa2_slew_target_hw_frames(2u, &slew19);
+    const uint64_t w3_hw = native_ioa2_slew_target_hw_frames(3u, &slew19);
+    assert(native_ioa2_clock_tick(&st19, &tb19, &slew19, t0 + (w2_hw + 500u) * 400ULL, &s, &h));
+    assert(st19.wrap_count == 2u && s == 2u * R);
+    native_ioa2_clock_resync_dma(&st19, &tb19, &slew19, 100u, t0 + (w2_hw + 500u) * 400ULL);
+    assert(st19.dma_active && !st19.dma_needs_resync);
+    const uint64_t delta_to_w3 = w3_hw - (w2_hw + 500u);
+    assert(native_ioa2_clock_on_dma_clamped(&st19, &tb19, &slew19, 100u + delta_to_w3,
+                                            t0 + w3_hw * 400ULL, &s, &h));
+    assert(s == 3u * R && h == t0 + w3_hw * 400ULL);
+
+    // Mid-stream backwards DMA reset (without prior stall) re-anchors and emits wrap 4 cleanly.
+    const uint64_t w4_hw = native_ioa2_slew_target_hw_frames(4u, &slew19);
+    assert(!native_ioa2_clock_on_dma_clamped(&st19, &tb19, &slew19, 50u,
+                                            t0 + (w3_hw + 480u) * 400ULL, &s, &h));
+    assert(native_ioa2_clock_on_dma_clamped(&st19, &tb19, &slew19, 50u + (w4_hw - w3_hw - 480u),
+                                            t0 + w4_hw * 400ULL, &s, &h));
+    assert(s == 4u * R && h == t0 + w4_hw * 400ULL);
 }
 
 } // namespace
@@ -340,6 +452,7 @@ int main() {
     test_slew_math();
     test_clock_dma_and_fallback();
     test_clock_dma_jitter_clamp();
+    test_clock_stall_dma_resync();
     test_actuator_consume();
     test_config_normalization();
     std::printf("test_native_ioa2: ALL PASSED (ring=%u, rate=%u)\n",

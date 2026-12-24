@@ -12,9 +12,10 @@ extern "C" {
 // Default stream timing and ring geometry (48 kHz LPCM, 16-bit signed packed).
 enum {
     NATIVE_IOA2_RATE = 48000u,
-    // 4096 frames = 16 KiB for stereo int16 (power of two).
-    // Absorbs 2x1024 CoreAudio write-ahead and 3-wrap ZTS slew without wrap collisions.
-    NATIVE_IOA2_RING_FRAMES = 4096u,
+    // 8192 frames (170.7 ms) = 32 KiB for stereo int16 (power of two, exact 2 x 16 KiB ARM64 pages).
+    // Leaves 6752 frames (140.7 ms) of write-ahead headroom above the 1440-frame steady read lag
+    // to absorb CoreAudio 2048-frame / double-buffered cycles and 3-wrap ZTS slew without collisions.
+    NATIVE_IOA2_RING_FRAMES = 8192u,
     NATIVE_IOA2_RING_PAGE_BYTES = 16384u,                // 16 KiB ARM64 page alignment floor
     NATIVE_IOA2_DEFAULT_OUT_LATENCY_FRAMES = 3360u,      // 1440 steady lag + 4*480 DSP flight (70.0 ms)
     NATIVE_IOA2_DEFAULT_OUT_SAFETY_FRAMES = 144u,        // 3.0 ms

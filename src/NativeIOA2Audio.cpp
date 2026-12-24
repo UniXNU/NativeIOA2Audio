@@ -291,6 +291,9 @@ class NativeIOA2Device : public IOAudio2Device {
     uint64_t seed = 0;
     NativeIOA2ClockState clockState = {};
     NativeIOA2ActuatorState actuatorState = {};
+    volatile uint32_t actuatorBusy = 0;
+    volatile uint32_t actuatorEpoch = 0;
+    uint32_t actuatorConsumedEpoch = 0;
 
     void writeEngineStatusLocked(uint64_t sampleTime, uint64_t hostTime, uint64_t newSeed, bool clearClientPos) {
         IOAudio2EngineStatus *st = native_ioa2_super_getIOEngineStatus(this);
@@ -413,19 +416,28 @@ class NativeIOA2Device : public IOAudio2Device {
             void *bytes = ringMem->getBytesNoCopy();
             if (bytes) memset(bytes, 0, ringMem->getLength());
         }
+        if (kind == EndpointKind::Actuator && gHasActuator && gActuatorOps.reset_cancel) {
+            gActuatorOps.reset_cancel(gActuatorOps.ctx);
+        }
         if (clockLock) {
             const IOInterruptState state = IOSimpleLockLockDisableInterrupt(clockLock);
             native_ioa2_clock_reset(&clockState, now);
-            native_ioa2_actuator_reset(&actuatorState);
             ++seed;
             writeEngineStatusLocked(0, now, seed, true);
+            if (kind == EndpointKind::Actuator) {
+                __atomic_store_n(&gState->actuator_anchor_host, now, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&actuatorEpoch, 1u, __ATOMIC_ACQ_REL);
+            }
             __atomic_store_n(&running, 1u, __ATOMIC_RELEASE);
             IOSimpleLockUnlockEnableInterrupt(clockLock, state);
         } else {
             native_ioa2_clock_reset(&clockState, now);
-            native_ioa2_actuator_reset(&actuatorState);
             ++seed;
             writeEngineStatus(0, now, seed, true);
+            if (kind == EndpointKind::Actuator) {
+                __atomic_store_n(&gState->actuator_anchor_host, now, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&actuatorEpoch, 1u, __ATOMIC_ACQ_REL);
+            }
             __atomic_store_n(&running, 1u, __ATOMIC_RELEASE);
         }
 
@@ -450,12 +462,8 @@ class NativeIOA2Device : public IOAudio2Device {
             const uint32_t starts = __atomic_add_fetch(&gState->mic_starts, 1u, __ATOMIC_RELAXED);
             printf("NativeIOA2: startIO HPMic starts=%u\n", starts);
         } else {
-            __atomic_store_n(&gState->actuator_anchor_host, now, __ATOMIC_RELEASE);
             __atomic_store_n(&gState->actuator_running, 1u, __ATOMIC_RELEASE);
             const uint32_t starts = __atomic_add_fetch(&gState->actuator_starts, 1u, __ATOMIC_RELAXED);
-            if (gHasActuator && gActuatorOps.reset_cancel) {
-                gActuatorOps.reset_cancel(gActuatorOps.ctx);
-            }
             if (starts <= 5u || (starts % 20u) == 0u) {
                 printf("NativeIOA2: startIO Actuator starts=%u\n", starts);
             }
@@ -622,6 +630,25 @@ public:
         if (kind != EndpointKind::Actuator || !ringMem || !__atomic_load_n(&running, __ATOMIC_ACQUIRE)) {
             return;
         }
+        // Non-blocking atomic busy guard serializes audioThread and the 2 ms ioa2TickCallback
+        // on actuatorState and enqueue_sample() without spinning, blocking, or holding a spinlock
+        // across board actuator callbacks.
+        if (__atomic_exchange_n(&actuatorBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+            return;
+        }
+        struct BusyGuard {
+            volatile uint32_t *flag;
+            ~BusyGuard() { __atomic_store_n(flag, 0u, __ATOMIC_RELEASE); }
+        } guard{ &actuatorBusy };
+
+        if (!__atomic_load_n(&running, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        const uint32_t epoch = __atomic_load_n(&actuatorEpoch, __ATOMIC_ACQUIRE);
+        if (epoch != actuatorConsumedEpoch) {
+            native_ioa2_actuator_reset(&actuatorState);
+            actuatorConsumedEpoch = epoch;
+        }
         const uint64_t now = mach_absolute_time();
         const uint64_t anchor = __atomic_load_n(&gState->actuator_anchor_host, __ATOMIC_ACQUIRE);
         if (now <= anchor) return;
@@ -635,7 +662,7 @@ public:
         auto *ring = static_cast<int16_t *>(ringMem->getBytesNoCopy());
         if (!ring) return;
 
-        uint8_t emit[16];
+        uint8_t emit[32];
         uint32_t envelopes = 0;
         uint32_t maxPeak = __atomic_load_n(&gState->actuator_peak, __ATOMIC_RELAXED);
         const uint32_t emitCount = native_ioa2_actuator_consume(
@@ -648,7 +675,9 @@ public:
         if (envelopes > 0u) {
             __atomic_add_fetch(&gState->actuator_envelopes, envelopes, __ATOMIC_RELAXED);
         }
-        if (gHasActuator && gActuatorOps.enqueue_sample) {
+        if (gHasActuator && gActuatorOps.enqueue_sample &&
+            __atomic_load_n(&running, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&actuatorEpoch, __ATOMIC_ACQUIRE) == epoch) {
             for (uint32_t i = 0; i < emitCount; ++i) {
                 gActuatorOps.enqueue_sample(gActuatorOps.ctx, emit[i]);
             }

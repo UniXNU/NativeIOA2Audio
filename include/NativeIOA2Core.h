@@ -30,6 +30,9 @@ struct NativeIOA2ClockState {
     uint64_t prev_dma_host;
     uint64_t last_dma_host;
     bool dma_active;
+    uint64_t dma_raw_base;
+    uint64_t dma_eff_base;
+    bool dma_needs_resync;
 };
 
 struct NativeIOA2ActuatorState {
@@ -55,6 +58,15 @@ uint64_t native_ioa2_slew_hw_to_sample_frames(uint64_t hw_frames,
                                                const struct NativeIOA2Slew *slew);
 
 void native_ioa2_clock_reset(struct NativeIOA2ClockState *st, uint64_t now_host);
+
+// Re-anchors raw hardware DMA frames against the current wrap_count/last_status_host
+// (using wall-clock elapsed frames when tb is non-null, or clamping up to cur_wrap_hw
+// when tb is null) so DMA ZTS updates resume cleanly after a >250 ms fallback stall or
+// DMA counter reset instead of being stranded behind wrap_count.
+void native_ioa2_clock_resync_dma(struct NativeIOA2ClockState *st,
+                                  const struct NativeIOA2Timebase *tb,
+                                  const struct NativeIOA2Slew *slew,
+                                  uint64_t dma_frames, uint64_t now_host);
 
 // Returns true when a new zero-timestamp should be published to IOAudio2EngineStatus.
 bool native_ioa2_clock_on_dma(struct NativeIOA2ClockState *st,
