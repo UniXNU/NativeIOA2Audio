@@ -42,9 +42,64 @@ struct NativeIOA2ActuatorState {
     bool trailing;
 };
 
+struct NativeIOA2PublishState {
+    bool audio_published;
+    bool actuator_published;
+    bool ahs_notifier_published;
+    uint32_t audio_endpoint_mask;
+};
+
+struct NativeIOA2ActuatorPublishPlan {
+    bool create_actuator;
+    bool create_ahs_notifier;
+};
+
+struct NativeIOA2AudioPublishPlan {
+    bool already_published;
+    uint32_t create_audio_mask;
+    bool create_actuator;
+    bool create_ahs_notifier;
+    bool preserve_existing_actuator;
+};
+
 // Normalizes and validates caller config into *out. Returns false on invalid parameters.
 bool native_ioa2_config_normalize(const struct NativeIOA2Config *in,
                                   struct NativeIOA2Config *out);
+
+// Normalizes and validates standalone Actuator publish config into *out.
+// Requires in != NULL, in->enable_actuator == true, and in->actuator_ops->start != NULL.
+bool native_ioa2_actuator_config_normalize(const struct NativeIOA2Config *in,
+                                           struct NativeIOA2Config *out);
+
+// Builds a normalized standalone Actuator config from explicit ops/flags/manufacturer.
+bool native_ioa2_actuator_config_from_ops(const struct NativeIOA2ActuatorOps *ops,
+                                          bool publish_ahs_ready,
+                                          const char *manufacturer,
+                                          struct NativeIOA2Config *out);
+
+// Lifecycle planning helpers shared by NativeIOA2Audio.cpp and host unit tests to
+// guarantee consistent early-before-audio, late-after-audio, and single-call publish orders.
+void native_ioa2_publish_state_reset(struct NativeIOA2PublishState *st);
+
+bool native_ioa2_publish_plan_actuator(const struct NativeIOA2PublishState *st,
+                                       bool publish_ahs_ready,
+                                       struct NativeIOA2ActuatorPublishPlan *plan);
+
+void native_ioa2_publish_commit_actuator(struct NativeIOA2PublishState *st,
+                                         bool actuator_created,
+                                         bool ahs_created);
+
+bool native_ioa2_publish_plan_audio(const struct NativeIOA2PublishState *st,
+                                    const struct NativeIOA2Config *resolved,
+                                    struct NativeIOA2AudioPublishPlan *plan);
+
+void native_ioa2_publish_commit_audio(struct NativeIOA2PublishState *st,
+                                      uint32_t created_audio_mask,
+                                      bool actuator_created,
+                                      bool ahs_created);
+
+bool native_ioa2_publish_is_tick_active(const struct NativeIOA2PublishState *st,
+                                        bool withdrawn);
 
 // Computes GCD-reduced ticks/frame rational ratio from mach_timebase_info numer/denom.
 bool native_ioa2_timebase_init(uint32_t rate_hz, uint32_t tb_numer, uint32_t tb_denom,

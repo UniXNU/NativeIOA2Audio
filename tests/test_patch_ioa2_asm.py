@@ -20,7 +20,7 @@ PLACEHOLDERS = [
 ]
 
 
-def make_sample_asm(include_mod_init: bool = True, slots: int = 197) -> str:
+def make_sample_asm(include_mod_init: bool = True, slots: int = 197, include_ahs_notifier: bool = True) -> str:
     lines = [
         "\t.text",
         "\t.p2align\t2",
@@ -35,12 +35,20 @@ def make_sample_asm(include_mod_init: bool = True, slots: int = 197) -> str:
         lines.append(f"\t.quad\t{sym}@AUTH(ia,9999,addr)")
     for i in range(slots - len(PLACEHOLDERS)):
         lines.append(f"\t.quad\t__ZN9IOService4slot{i}Ev@AUTH(ia,{100 + i},addr)")
+    if include_ahs_notifier:
+        lines.extend([
+            "__ZTV24AHSFirmwareReadyNotifier:",
+            "\t.xword\t0",
+            "\t.xword\t0",
+            "\t.quad\t__ZN9IOService4freeEv@AUTH(ia,1234,addr)",
+        ])
     if include_mod_init:
         lines.extend([
             "\t.section\t__DATA,__mod_init_func,mod_init_funcs",
             "\t.p2align\t3, 0x0",
             "\t.quad\t__GLOBAL__sub_I_NativeIOA2Audio.cpp",
             "\t.no_dead_strip\t__ZL20NativeIOA2Device_ktv",
+            "\t.no_dead_strip\t__ZL28AHSFirmwareReadyNotifier_ktv",
             ".zerofill __DATA,__bss,__MergedGlobals,400,3 ; @_MergedGlobals",
             "\t.file\t83 \"/src\" \"NativeIOA2Audio.h\"",
         ])
@@ -65,6 +73,8 @@ def main() -> int:
         assert "\t.globl\t__GLOBAL__sub_I_NativeIOA2Audio.cpp\n__GLOBAL__sub_I_NativeIOA2Audio.cpp:" in text
         assert ".quad\t__GLOBAL__sub_I_NativeIOA2Audio.cpp" not in text
         assert ".no_dead_strip\t__ZL20NativeIOA2Device_ktv" in text
+        assert ".no_dead_strip\t__ZL28AHSFirmwareReadyNotifier_ktv" in text
+        assert "__ZTV24AHSFirmwareReadyNotifier:" in text
         assert ".zerofill __DATA,__bss,__MergedGlobals,400,3" in text
         assert ".file\t83" in text
         for sym, expected in PLACEHOLDERS:

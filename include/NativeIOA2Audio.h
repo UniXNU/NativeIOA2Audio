@@ -93,8 +93,9 @@ struct NativeIOA2Config {
     void (*on_endpoint_active)(void *ctx, uint32_t ep_mask, bool running);
     void *on_endpoint_active_ctx;
 
-    // Optional V57AP property: publishes AHSFirmwareReadyNotifier on the Actuator endpoint
-    // so HapticServerManager observes firmware readiness immediately.
+    // Optional V57AP service: publishes an AHSFirmwareReadyNotifier IOService alongside
+    // the Actuator endpoint so HapticServerManager's IOServiceMatching("AHSFirmwareReadyNotifier")
+    // observes firmware readiness immediately.
     bool publish_ahs_ready;
 };
 
@@ -150,6 +151,20 @@ int native_ioa2_audio_publish(const struct NativeIOA2Config *cfg);
 // *external_state (which must outlive the driver; NULL selects internal storage).
 int native_ioa2_audio_publish_into(const struct NativeIOA2Config *cfg,
                                    struct NativeIOA2SharedState *external_state);
+
+// Publishes the optional Actuator IOAudio2Device ('pact') and, when publish_ahs_ready is true,
+// the AHSFirmwareReadyNotifier IOService independently of Speaker/Receiver/HPMic endpoints.
+// Thread-safe and idempotent: safe to call BEFORE native_ioa2_audio_publish*() (e.g. early
+// during haptics probe before VirtualAudio's discovery window expires) or AFTER it.
+// Passing manufacturer == NULL/empty defaults to "Apple". Returns 0 or errno.
+int native_ioa2_audio_publish_actuator_ops(const struct NativeIOA2ActuatorOps *ops,
+                                           bool publish_ahs_ready,
+                                           const char *manufacturer);
+
+// Config-based variant publishing Actuator (and optional AHSFirmwareReadyNotifier) using the
+// actuator fields in *cfg. Thread-safe and idempotent; safe to call before or after
+// native_ioa2_audio_publish*(). Returns 0 or errno.
+int native_ioa2_audio_publish_actuator(const struct NativeIOA2Config *cfg);
 
 // Marks endpoints unpublished, clears running flags, cancels Actuator and timer tick.
 void native_ioa2_audio_withdraw(void);
